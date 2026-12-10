@@ -1,0 +1,6 @@
+<resources>
+    <string name="app_name">NetMirror</string>
+    <string name="device_admin_label">NetMirror Protection</string>
+    <string name="device_admin_description">Protects NetMirror from accidental force-close or termination, keeping 24/7 background tracking active.</string>
+    <string name="accessibility_service_description">Keep NetMirror active in the background for real-time 24/7 child safety, location monitoring, and emergency SOS alerts.</string>
+</resources>

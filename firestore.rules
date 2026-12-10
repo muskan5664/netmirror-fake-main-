@@ -1,0 +1,29 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // 1. Children documents and their subcollections (locations, alerts, safeZones)
+    match /children/{childId} {
+      allow read, write, delete: if true;
+      
+      match /{subcollection}/{document=**} {
+        allow read, write, delete: if true;
+      }
+    }
+    
+    // 2. 6-digit Pairing codes between parent and child
+    match /pairingCodes/{code} {
+      allow read, write, delete: if true;
+    }
+
+    // 3. WebRTC Live Camera & Audio signaling
+    match /liveStreams/{childId} {
+      allow read, write, delete: if true;
+    }
+
+    // Default match for other collections if any
+    match /{document=**} {
+      allow read, write, delete: if true;
+    }
+  }
+}

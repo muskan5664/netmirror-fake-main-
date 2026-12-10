@@ -1,0 +1,40 @@
+{
+  "project_info": {
+    "project_number": "190946544026",
+    "firebase_url": "https://locationtrack-f0a1a-default-rtdb.firebaseio.com",
+    "project_id": "locationtrack-f0a1a",
+    "storage_bucket": "locationtrack-f0a1a.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:190946544026:android:ef94c6b52ee3d8245ed223",
+        "android_client_info": {
+          "package_name": "com.aistudio.parentalsafety.v2"
+        }
+      },
+      "oauth_client": [
+        {
+          "client_id": "190946544026-qrp5unlug4v04f1pjega0g7iqi3pmpob.apps.googleusercontent.com",
+          "client_type": 3
+        }
+      ],
+      "api_key": [
+        {
+          "current_key": "AIzaSyA8sdTfs_PY7FrGI8LQq4aIrCZn1HnDhu8"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": [
+            {
+              "client_id": "190946544026-qrp5unlug4v04f1pjega0g7iqi3pmpob.apps.googleusercontent.com",
+              "client_type": 3
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
