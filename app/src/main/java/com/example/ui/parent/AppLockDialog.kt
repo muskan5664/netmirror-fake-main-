@@ -117,7 +117,7 @@ fun AppLockDialog(
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                     supportingText = {
-                        Text("Child can type this PIN in NetMirror on their phone to unlock it.", style = MaterialTheme.typography.labelSmall)
+                        Text("Child can type this PIN in Parental Safety on their phone to unlock it.", style = MaterialTheme.typography.labelSmall)
                     }
                 )
 

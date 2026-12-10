@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Calendar body -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M33,32h42c3.3,0 6,2.7 6,6v37c0,3.3 -2.7,6 -6,6H33c-3.3,0 -6,-2.7 -6,-6V38C27,34.7 29.7,32 33,32z" />
+    <!-- Top header bar -->
+    <path
+        android:fillColor="#EF5350"
+        android:pathData="M33,32h42c3.3,0 6,2.7 6,6v8H27v-8C27,34.7 29.7,32 33,32z" />
+    <!-- Rings -->
+    <path
+        android:fillColor="#E0F2F1"
+        android:pathData="M39,26h5v10h-5zM64,26h5v10h-5z" />
+    <!-- Date grid squares -->
+    <path
+        android:fillColor="#00695C"
+        android:pathData="M35,53h8v7h-8zM50,53h8v7h-8zM65,53h8v7h-8zM35,66h8v7h-8zM50,66h8v7h-8z" />
+    <path
+        android:fillColor="#EF5350"
+        android:pathData="M65,66h8v7h-8z" />
+</vector>

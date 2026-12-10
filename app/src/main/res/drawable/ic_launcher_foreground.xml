@@ -3,6 +3,6 @@
     <item
         android:width="66dp"
         android:height="66dp"
-        android:drawable="@drawable/netmirror_logo"
+        android:drawable="@drawable/parental_safety_logo_1796886570319"
         android:gravity="center" />
 </layer-list>

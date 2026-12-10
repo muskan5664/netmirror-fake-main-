@@ -156,7 +156,7 @@ class ParentalSafetyRepositoryImpl(
                 safeZoneLatitude = obj.optDouble("safeZoneLatitude", 0.0),
                 safeZoneLongitude = obj.optDouble("safeZoneLongitude", 0.0),
                 safeZoneRadiusMeters = obj.optDouble("safeZoneRadiusMeters", 200.0).toFloat(),
-                notificationTitle = obj.optString("notificationTitle", "NetMirror Active 🟢"),
+                notificationTitle = obj.optString("notificationTitle", "Parental Safety Active"),
                 notificationMessage = obj.optString("notificationMessage", "24/7 Safety & Background Protection Active")
             )
         } catch (e: Exception) {
@@ -666,7 +666,7 @@ class ParentalSafetyRepositoryImpl(
     }
 
     override suspend fun updateChildNotification(childId: String, title: String, message: String) {
-        val cleanTitle = title.trim().ifEmpty { "NetMirror Active 🟢" }
+        val cleanTitle = title.trim().ifEmpty { "Parental Safety Active" }
         val cleanMessage = message.trim().ifEmpty { "24/7 Safety & Background Protection Active" }
         val existing = getLocalChild(childId)
         if (existing != null) {
@@ -1790,6 +1790,139 @@ class ParentalSafetyRepositoryImpl(
                 trySend(packet)
             }
         awaitClose { listener.remove() }
+    }
+
+    override fun observeP2pFileSession(childId: String): Flow<com.example.data.model.P2pFileSignalingSession?> = callbackFlow {
+        if (childId.isBlank()) {
+            trySend(null)
+            awaitClose {}
+            return@callbackFlow
+        }
+        val listener = firestore.collection("p2pFileSessions").document(childId)
+            .addSnapshotListener { snapshot, error ->
+                if (error != null) {
+                    android.util.Log.w("ParentalSafetyRepo", "observeP2pFileSession error: ${error.message}")
+                    return@addSnapshotListener
+                }
+                val session = snapshot?.toObject(com.example.data.model.P2pFileSignalingSession::class.java)
+                trySend(session)
+            }
+        awaitClose { listener.remove() }
+    }
+
+    override suspend fun startP2pFileSession(
+        childId: String,
+        sessionId: String,
+        parentId: String,
+        offerSdp: String
+    ) {
+        val now = System.currentTimeMillis()
+        val doc = mapOf(
+            "sessionId" to sessionId,
+            "childId" to childId,
+            "parentId" to parentId,
+            "active" to true,
+            "status" to "OFFERING",
+            "offerSdp" to offerSdp,
+            "answerSdp" to "",
+            "parentIceCandidates" to emptyList<Map<String, Any>>(),
+            "childIceCandidates" to emptyList<Map<String, Any>>(),
+            "errorMessage" to "",
+            "requestedAt" to now,
+            "updatedAt" to now
+        )
+        try {
+            withTimeout(10_000L) {
+                firestore.collection("p2pFileSessions").document(childId).set(doc).await()
+            }
+        } catch (e: Exception) {
+            android.util.Log.e("ParentalSafetyRepo", "startP2pFileSession failed: ${e.message}", e)
+            throw IllegalStateException(describeFirestoreError(e, "starting P2P file session"), e)
+        }
+    }
+
+    override suspend fun sendP2pFileAnswer(childId: String, sessionId: String, answerSdp: String) {
+        val now = System.currentTimeMillis()
+        val updates = mapOf(
+            "sessionId" to sessionId,
+            "answerSdp" to answerSdp,
+            "status" to "ANSWERED",
+            "updatedAt" to now
+        )
+        try {
+            withTimeout(8_000L) {
+                firestore.collection("p2pFileSessions").document(childId)
+                    .set(updates, SetOptions.merge()).await()
+            }
+        } catch (e: Exception) {
+            android.util.Log.w("ParentalSafetyRepo", "sendP2pFileAnswer error: ${e.message}")
+        }
+    }
+
+    override suspend fun sendP2pFileIceCandidates(
+        childId: String,
+        sessionId: String,
+        candidates: List<Map<String, Any>>,
+        isParent: Boolean
+    ) {
+        if (candidates.isEmpty()) return
+        val field = if (isParent) "parentIceCandidates" else "childIceCandidates"
+        val updates = mapOf(
+            "sessionId" to sessionId,
+            field to com.google.firebase.firestore.FieldValue.arrayUnion(*candidates.toTypedArray()),
+            "updatedAt" to System.currentTimeMillis()
+        )
+        try {
+            withTimeout(8_000L) {
+                firestore.collection("p2pFileSessions").document(childId)
+                    .set(updates, SetOptions.merge()).await()
+            }
+        } catch (e: Exception) {
+            android.util.Log.w("ParentalSafetyRepo", "sendP2pFileIceCandidates error: ${e.message}")
+        }
+    }
+
+    override suspend fun updateP2pFileSessionStatus(
+        childId: String,
+        sessionId: String,
+        status: String,
+        errorMessage: String
+    ) {
+        val updates = mapOf(
+            "sessionId" to sessionId,
+            "status" to status,
+            "errorMessage" to errorMessage,
+            "updatedAt" to System.currentTimeMillis()
+        )
+        try {
+            withTimeout(6_000L) {
+                firestore.collection("p2pFileSessions").document(childId)
+                    .set(updates, SetOptions.merge()).await()
+            }
+        } catch (e: Exception) {
+            android.util.Log.w("ParentalSafetyRepo", "updateP2pFileSessionStatus notice: ${e.message}")
+        }
+    }
+
+    override suspend fun closeP2pFileSession(childId: String, sessionId: String) {
+        val updates = mapOf(
+            "active" to false,
+            "status" to "CLOSED",
+            "offerSdp" to "",
+            "answerSdp" to "",
+            "parentIceCandidates" to emptyList<Map<String, Any>>(),
+            "childIceCandidates" to emptyList<Map<String, Any>>(),
+            "errorMessage" to "",
+            "updatedAt" to System.currentTimeMillis()
+        )
+        try {
+            withTimeout(6_000L) {
+                firestore.collection("p2pFileSessions").document(childId)
+                    .set(updates, SetOptions.merge()).await()
+            }
+        } catch (e: Exception) {
+            android.util.Log.w("ParentalSafetyRepo", "closeP2pFileSession notice: ${e.message}")
+        }
     }
 
     override suspend fun runConnectionDiagnostic(deviceId: String): com.example.data.model.ConnectionDiagnosticResult {

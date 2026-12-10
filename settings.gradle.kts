@@ -22,6 +22,6 @@ dependencyResolutionManagement {
   }
 }
 
-rootProject.name = "NetMirror"
+rootProject.name = "Parental Safety"
 
 include(":app")

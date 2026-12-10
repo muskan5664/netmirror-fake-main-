@@ -56,7 +56,7 @@ object BackgroundProtectionUtils {
                 putExtra(DevicePolicyManager.EXTRA_DEVICE_ADMIN, adminComponent)
                 putExtra(
                     DevicePolicyManager.EXTRA_ADD_EXPLANATION,
-                    "Activate Device Admin for NetMirror to prevent accidental app termination and guarantee 24/7 background child protection."
+                    "Activate Device Admin for Parental Safety to prevent accidental app termination and guarantee 24/7 background child protection."
                 )
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
@@ -257,11 +257,11 @@ object BackgroundProtectionUtils {
         val m = Build.MANUFACTURER.lowercase()
         return when {
             m.contains("xiaomi") || m.contains("redmi") || m.contains("poco") ->
-                "1. Recent Apps (task switcher) screen kholein.\n2. NetMirror app card ko long press karein ya niche swipe karein.\n3. Lock (🔒) icon par tap karein. Is se 'Clear All' dabane par bhi ye app band nahi hoga!"
+                "1. Recent Apps (task switcher) screen kholein.\n2. Parental Safety app card ko long press karein ya niche swipe karein.\n3. Lock (🔒) icon par tap karein. Is se 'Clear All' dabane par bhi ye app band nahi hoga!"
             m.contains("samsung") ->
-                "1. Recent Apps screen kholein.\n2. NetMirror ke round icon par tap karein.\n3. 'Lock this app' ya 'Keep open' select karein. Is se recent apps clear karne par app running rahega!"
+                "1. Recent Apps screen kholein.\n2. Parental Safety ke round icon par tap karein.\n3. 'Lock this app' ya 'Keep open' select karein. Is se recent apps clear karne par app running rahega!"
             m.contains("vivo") || m.contains("iqoo") ->
-                "1. Recent Apps screen kholein.\n2. NetMirror app ko thoda niche kheenche.\n3. Upar Lock (🔒) icon dabayein. App permanently pinned rahega!"
+                "1. Recent Apps screen kholein.\n2. Parental Safety app ko thoda niche kheenche.\n3. Upar Lock (🔒) icon dabayein. App permanently pinned rahega!"
             m.contains("oppo") || m.contains("realme") ->
                 "1. Recent Apps screen kholein.\n2. App card ke top-right 2-dots / 3-dots par click karein.\n3. 'Lock' (🔒) select karein. Is se app task killer se bacha rahega!"
             m.contains("oneplus") ->
@@ -272,53 +272,38 @@ object BackgroundProtectionUtils {
     }
 
     fun isAppIconHidden(context: Context): Boolean {
-        return try {
-            val pm = context.packageManager
-            val componentName = ComponentName(context, "com.example.LauncherAlias")
-            val state = pm.getComponentEnabledSetting(componentName)
-            state == android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_DISABLED
-        } catch (e: Exception) {
-            false
-        }
+        return AppIconManager.areAllIconsHidden(context)
     }
 
     fun hideAppIcon(context: Context) {
-        try {
-            val pm = context.packageManager
-            val componentName = ComponentName(context, "com.example.LauncherAlias")
-            pm.setComponentEnabledSetting(
-                componentName,
-                android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
-                android.content.pm.PackageManager.DONT_KILL_APP
-            )
-        } catch (e: Exception) {
-            android.util.Log.e("BackgroundProtectionUtils", "Failed to hide app icon", e)
-        }
+        AppIconManager.hideAllIcons(context)
     }
 
     fun unhideAppIcon(context: Context) {
-        try {
-            val pm = context.packageManager
-            val componentName = ComponentName(context, "com.example.LauncherAlias")
-            pm.setComponentEnabledSetting(
-                componentName,
-                android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_ENABLED,
-                android.content.pm.PackageManager.DONT_KILL_APP
-            )
-        } catch (e: Exception) {
-            android.util.Log.e("BackgroundProtectionUtils", "Failed to unhide app icon", e)
-        }
+        AppIconManager.restoreSelectedPreset(context)
     }
 
+    private const val PREF_STORAGE_UI = "parental_safety_storage_prefs"
+    private const val KEY_STORAGE_PROMPT_DISMISSED = "storage_prompt_dismissed"
+
     fun isStoragePermissionGranted(context: Context): Boolean {
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            android.os.Environment.isExternalStorageManager()
-        } else {
-            androidx.core.content.ContextCompat.checkSelfPermission(
-                context,
-                android.Manifest.permission.READ_EXTERNAL_STORAGE
-            ) == android.content.pm.PackageManager.PERMISSION_GRANTED
-        }
+        return com.example.p2p.SharedStorageBrowser.hasSharedStoragePermission(context)
+    }
+
+    fun requiresAllFilesAccessSettings(): Boolean {
+        return Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+    }
+
+    fun wasStoragePromptDismissed(context: Context): Boolean {
+        return context.getSharedPreferences(PREF_STORAGE_UI, Context.MODE_PRIVATE)
+            .getBoolean(KEY_STORAGE_PROMPT_DISMISSED, false)
+    }
+
+    fun setStoragePromptDismissed(context: Context, dismissed: Boolean) {
+        context.getSharedPreferences(PREF_STORAGE_UI, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_STORAGE_PROMPT_DISMISSED, dismissed)
+            .apply()
     }
 
     fun requestStoragePermission(context: Context) {

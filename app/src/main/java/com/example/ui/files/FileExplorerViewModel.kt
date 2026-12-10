@@ -16,7 +16,8 @@ data class FileItem(
 )
 
 class FileExplorerViewModel : ViewModel() {
-    private val rootDir = Environment.getExternalStorageDirectory() ?: Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS)
+    private val storageBrowser = com.example.p2p.SharedStorageBrowser()
+    private val rootDir = storageBrowser.getRootDirectory()
     private val _currentDir = MutableStateFlow(rootDir)
     val currentDir: StateFlow<File> = _currentDir.asStateFlow()
 
@@ -32,11 +33,16 @@ class FileExplorerViewModel : ViewModel() {
 
     fun loadFiles(directory: File) {
         if (!directory.exists()) return
+        if (!storageBrowser.isPathAllowed(directory)) {
+            _statusMessage.value = "Access to Android-restricted or private app directories is not allowed."
+            return
+        }
         _currentDir.value = directory
         val items = mutableListOf<FileItem>()
         try {
             directory.listFiles()?.let { files ->
                 for (f in files) {
+                    if (f.name.startsWith(".") || !storageBrowser.isPathAllowed(f)) continue
                     items.add(
                         FileItem(
                             file = f,
@@ -55,6 +61,10 @@ class FileExplorerViewModel : ViewModel() {
     }
 
     fun navigateTo(directory: File) {
+        if (!storageBrowser.isPathAllowed(directory)) {
+            _statusMessage.value = "Restricted Android directory cannot be opened."
+            return
+        }
         if (directory.isDirectory && directory.canRead()) {
             loadFiles(directory)
         } else {
@@ -64,7 +74,7 @@ class FileExplorerViewModel : ViewModel() {
 
     fun navigateUp(): Boolean {
         val parent = _currentDir.value.parentFile
-        if (parent != null && parent.exists() && parent.canRead()) {
+        if (parent != null && storageBrowser.isPathAllowed(parent) && parent.exists() && parent.canRead()) {
             loadFiles(parent)
             return true
         }

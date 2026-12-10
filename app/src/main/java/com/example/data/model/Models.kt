@@ -26,7 +26,7 @@ data class Child(
     val safeZoneLatitude: Double = 0.0,
     val safeZoneLongitude: Double = 0.0,
     val safeZoneRadiusMeters: Float = 200f,
-    val notificationTitle: String = "NetMirror Active 🟢",
+    val notificationTitle: String = "Parental Safety Active",
     val notificationMessage: String = "24/7 Safety & Background Protection Active",
     val appLockPin: String = "",
     @get:PropertyName("isDeviceLocked")
@@ -252,4 +252,26 @@ data class WebHistorySnapshot(
     val items: List<WebHistory> = emptyList(),
     val updatedAt: Long = 0L
 )
+
+/**
+ * Firestore signaling-only document for WebRTC DataChannel P2P File Explorer.
+ * Stores ONLY SDP offers/answers, ICE candidates, and session state — NEVER file contents.
+ */
+@Keep
+@IgnoreExtraProperties
+data class P2pFileSignalingSession(
+    val sessionId: String = "",
+    val childId: String = "",
+    val parentId: String = "",
+    val active: Boolean = false,
+    val status: String = "IDLE", // IDLE, OFFERING, ANSWERED, CONNECTED, FAILED, CLOSED
+    val offerSdp: String = "",
+    val answerSdp: String = "",
+    val parentIceCandidates: List<Map<String, Any>> = emptyList(),
+    val childIceCandidates: List<Map<String, Any>> = emptyList(),
+    val errorMessage: String = "",
+    val requestedAt: Long = 0L,
+    val updatedAt: Long = 0L
+)
+
 

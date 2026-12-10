@@ -55,6 +55,7 @@ import androidx.compose.material.icons.filled.PersonRemove
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockReset
+import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.text.style.TextAlign
@@ -140,6 +141,7 @@ fun ChildDashboardScreen(
     var showAddParentDialog by remember { mutableStateOf(false) }
     var showUnlockPinDialog by remember { mutableStateOf(false) }
     var showFileExplorer by remember { mutableStateOf(false) }
+    var showIconPickerDialog by remember { mutableStateOf(false) }
 
     if (showFileExplorer) {
         com.example.ui.files.FileExplorerScreen(onBack = { showFileExplorer = false })
@@ -178,7 +180,31 @@ fun ChildDashboardScreen(
 
     val areCorePermissionsGranted = isLocationGranted && isCameraGranted && isAudioGranted
     var showStoragePermissionPrompt by remember {
-        mutableStateOf(!isStorageGranted)
+        mutableStateOf(!isStorageGranted && !BackgroundProtectionUtils.wasStoragePromptDismissed(context))
+    }
+
+    val legacyStoragePermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        isStorageGranted = granted || BackgroundProtectionUtils.isStoragePermissionGranted(context)
+        if (isStorageGranted) {
+            showStoragePermissionPrompt = false
+            BackgroundProtectionUtils.setStoragePromptDismissed(context, false)
+        } else {
+            Toast.makeText(
+                context,
+                "Storage read permission denied. You can enable it later in App Settings.",
+                Toast.LENGTH_LONG
+            ).show()
+        }
+    }
+
+    val requestStorageAccess: () -> Unit = {
+        if (BackgroundProtectionUtils.requiresAllFilesAccessSettings()) {
+            BackgroundProtectionUtils.requestStoragePermission(context)
+        } else {
+            legacyStoragePermissionLauncher.launch(Manifest.permission.READ_EXTERNAL_STORAGE)
+        }
     }
 
     DisposableEffect(lifecycleOwner) {
@@ -192,6 +218,7 @@ fun ChildDashboardScreen(
                     isAudioGranted = checkHasAudio(context)
                     if (isStorageGranted) {
                         showStoragePermissionPrompt = false
+                        BackgroundProtectionUtils.setStoragePromptDismissed(context, false)
                     }
                 }
                 androidx.lifecycle.Lifecycle.Event.ON_PAUSE,
@@ -229,7 +256,7 @@ fun ChildDashboardScreen(
         if (!areCorePermissionsGranted) {
             multiplePermissionsState.launchMultiplePermissionRequest()
         }
-        if (!isStorageGranted) {
+        if (!isStorageGranted && !BackgroundProtectionUtils.wasStoragePromptDismissed(context)) {
             showStoragePermissionPrompt = true
         }
     }
@@ -487,7 +514,10 @@ fun ChildDashboardScreen(
 
     if (showStoragePermissionPrompt && !isStorageGranted) {
         AlertDialog(
-            onDismissRequest = { showStoragePermissionPrompt = false },
+            onDismissRequest = {
+                BackgroundProtectionUtils.setStoragePromptDismissed(context, true)
+                showStoragePermissionPrompt = false
+            },
             icon = {
                 Icon(
                     Icons.Filled.Folder,
@@ -497,34 +527,67 @@ fun ChildDashboardScreen(
                 )
             },
             title = {
-                Text("Allow Storage Access 📁", fontWeight = FontWeight.Bold, textAlign = TextAlign.Center)
-            },
-            text = {
                 Text(
-                    "Child device se photos, videos aur all files ko access karne aur parent phone par display karne ke liye Storage Access (Manage All Files) permission enable karein.",
-                    style = MaterialTheme.typography.bodyMedium,
+                    "Allow Shared Storage Access",
+                    fontWeight = FontWeight.Bold,
                     textAlign = TextAlign.Center
                 )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        if (BackgroundProtectionUtils.requiresAllFilesAccessSettings()) {
+                            "To let the paired Parent browse and download files directly over peer-to-peer WebRTC, allow All Files Access on the next Android Settings screen."
+                        } else {
+                            "To let the paired Parent browse and download files directly over peer-to-peer WebRTC, grant Read Storage permission."
+                        },
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                    Text(
+                        "Only accessible shared storage folders (such as Downloads, Documents, DCIM, and Pictures) are exposed. Other apps' private data and Android-restricted folders (Android/data, Android/obb) are never accessed.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
             },
             confirmButton = {
                 Button(
                     onClick = {
-                        BackgroundProtectionUtils.requestStoragePermission(context)
                         showStoragePermissionPrompt = false
+                        requestStorageAccess()
                     },
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("child_grant_storage_dialog_button")
                 ) {
-                    Text("Allow Storage Access")
+                    Text(
+                        if (BackgroundProtectionUtils.requiresAllFilesAccessSettings()) {
+                            "Open Android Storage Settings"
+                        } else {
+                            "Grant Storage Permission"
+                        }
+                    )
                 }
             },
             dismissButton = {
                 TextButton(
-                    onClick = { showStoragePermissionPrompt = false },
-                    modifier = Modifier.fillMaxWidth()
+                    onClick = {
+                        BackgroundProtectionUtils.setStoragePromptDismissed(context, true)
+                        showStoragePermissionPrompt = false
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("child_dismiss_storage_dialog_button")
                 ) {
-                    Text("Later")
+                    Text("Not Now")
                 }
             }
+        )
+    }
+
+    if (showIconPickerDialog) {
+        com.example.ui.common.AppIconPickerDialog(
+            onDismiss = { showIconPickerDialog = false }
         )
     }
 
@@ -533,6 +596,15 @@ fun ChildDashboardScreen(
             TopAppBar(
                 title = { Text("Child Mode") },
                 actions = {
+                    IconButton(
+                        onClick = { showIconPickerDialog = true },
+                        modifier = Modifier.testTag("child_icon_switcher_button")
+                    ) {
+                        Icon(
+                            Icons.Filled.Palette,
+                            contentDescription = "Change App Icon and Name"
+                        )
+                    }
                     if (isPaired) {
                         IconButton(onClick = { showUnpairDialog = true }) {
                             Icon(
@@ -616,7 +688,7 @@ fun ChildDashboardScreen(
                             )
                             Spacer(modifier = Modifier.width(8.dp))
                             Text(
-                                "Storage Access Required 📁",
+                                "Shared Storage Access Needed",
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.Bold,
                                 color = MaterialTheme.colorScheme.onErrorContainer
@@ -624,24 +696,30 @@ fun ChildDashboardScreen(
                         }
                         Spacer(modifier = Modifier.height(6.dp))
                         Text(
-                            "Child device se photos, videos aur files ko parent phone par dekhne ke liye 'Allow access to manage all files' permission allow karein.",
+                            if (BackgroundProtectionUtils.requiresAllFilesAccessSettings()) {
+                                "Grant All Files Access in Android Settings so the paired Parent can browse accessible shared folders directly over WebRTC P2P. Private app folders (Android/data, Android/obb) are never accessed."
+                            } else {
+                                "Grant Storage permission so the paired Parent can browse accessible shared folders directly over WebRTC P2P."
+                            },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onErrorContainer
                         )
                         Spacer(modifier = Modifier.height(10.dp))
                         Button(
-                            onClick = { BackgroundProtectionUtils.requestStoragePermission(context) },
+                            onClick = { requestStorageAccess() },
                             colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
-                            modifier = Modifier.fillMaxWidth()
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("child_storage_banner_button")
                         ) {
-                            Text("Allow Storage Access")
+                            Text("Grant Storage Access")
                         }
                     }
                 }
             }
 
             // 24/7 Background Running Status & Protection Settings Card (Always visible on child device)
-            BackgroundProtectionCard(context = context)
+            BackgroundProtectionCard(context = context, onRequestStorageAccess = requestStorageAccess)
 
             Spacer(modifier = Modifier.height(20.dp))
 
@@ -1162,7 +1240,10 @@ fun ChildDashboardScreen(
 }
 
 @Composable
-fun BackgroundProtectionCard(context: Context) {
+fun BackgroundProtectionCard(
+    context: Context,
+    onRequestStorageAccess: () -> Unit = { BackgroundProtectionUtils.requestStoragePermission(context) }
+) {
     var isIgnoringBattery by remember {
         mutableStateOf(BackgroundProtectionUtils.isBatteryOptimizationIgnored(context))
     }
@@ -1218,7 +1299,7 @@ fun BackgroundProtectionCard(context: Context) {
                 putExtra(DevicePolicyManager.EXTRA_DEVICE_ADMIN, adminComponent)
                 putExtra(
                     DevicePolicyManager.EXTRA_ADD_EXPLANATION,
-                    "Activate Device Admin for NetMirror to prevent accidental app termination and guarantee 24/7 background child protection."
+                    "Activate Device Admin for Parental Safety to prevent accidental app termination and guarantee 24/7 background child protection."
                 )
             }
             deviceAdminLauncher.launch(intent)
@@ -1264,7 +1345,7 @@ fun BackgroundProtectionCard(context: Context) {
                     Text(
                         "Kaise On Karein:\n" +
                         "1. 'Direct Activate' dabayein aur screen par 'Activate this device admin app' select karein.\n\n" +
-                        "2. Agar popup screen par nahi aata, toh 'Open Settings' dabayein aur 'Device admin apps' list me 'NetMirror Protection' ko ON karein.\n\n" +
+                        "2. Agar popup screen par nahi aata, toh 'Open Settings' dabayein aur 'Device admin apps' list me 'Parental Safety Protection' ko ON karein.\n\n" +
                         "3. Android 13/14 Restricted Settings: Agar setting disable dikh rahi ho, toh 'App Info' dabayein -> top right 3-dots par click karein -> 'Allow restricted settings' select karein.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -1325,9 +1406,9 @@ fun BackgroundProtectionCard(context: Context) {
                     Spacer(modifier = Modifier.height(12.dp))
                     Text(
                         "Universal 24/7 Tips:\n" +
-                        "• AutoStart: 'Open Settings' dabayein aur NetMirror ko ON karein.\n" +
+                        "• AutoStart: 'Open Settings' dabayein aur Parental Safety ko ON karein.\n" +
                         "• Battery Saver: App Info -> Battery me 'Unrestricted' ya 'No restrictions' karein.\n" +
-                        "• Recent Apps Lock: App switch screen (Recent Apps) par NetMirror ko niche swipe karke Lock icon dabayein.",
+                        "• Recent Apps Lock: App switch screen (Recent Apps) par Parental Safety ko niche swipe karke Lock icon dabayein.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -1468,7 +1549,7 @@ fun BackgroundProtectionCard(context: Context) {
                                 text = if (!isNotificationsAllowed)
                                     "⚠️ Notification setting is OFF! Tap 'Fix Notification' to show icon at top."
                                 else if (isServiceRunning)
-                                    "Notification visible in top tray ('NetMirror Active 🟢')"
+                                    "Notification visible in top tray ('${com.example.util.AppIconManager.getSelectedPreset(context).defaultNotificationTitle}')"
                                 else
                                     "Tap 'Start Service' to show notification and start 24/7 protection",
                                 style = MaterialTheme.typography.bodySmall,
@@ -1538,15 +1619,22 @@ fun BackgroundProtectionCard(context: Context) {
                         fontWeight = FontWeight.SemiBold
                     )
                     Text(
-                        text = if (isStorageAllowed) "Active • Child device files accessible" else "Tap Allow -> Enable 'Allow access to manage all files'",
+                        text = if (isStorageAllowed) {
+                            "Active • Shared storage accessible via WebRTC P2P"
+                        } else if (BackgroundProtectionUtils.requiresAllFilesAccessSettings()) {
+                            "Not granted • Tap Allow to open Android All Files Access Settings"
+                        } else {
+                            "Not granted • Tap Allow to grant Read Storage permission"
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = if (isStorageAllowed) Color(0xFF2E7D32) else Color.Gray
                     )
                 }
                 if (!isStorageAllowed) {
                     Button(
-                        onClick = { BackgroundProtectionUtils.requestStoragePermission(context) },
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                        onClick = { onRequestStorageAccess() },
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        modifier = Modifier.testTag("child_bg_card_storage_allow_button")
                     ) {
                         Text("Allow", style = MaterialTheme.typography.labelMedium)
                     }
@@ -1875,7 +1963,57 @@ fun BackgroundProtectionCard(context: Context) {
 
             Spacer(modifier = Modifier.height(10.dp))
 
-            // 7. Hide App Icon (Stealth Mode) - Always accessible without permission restriction
+            // 7. App Icon & Name Preset Switcher
+            var showCardIconPicker by remember { mutableStateOf(false) }
+            val observedPreset by com.example.util.AppIconManager.selectedPresetFlow.collectAsState()
+            val currentIconPreset = observedPreset ?: remember { com.example.util.AppIconManager.getSelectedPreset(context) }
+            if (showCardIconPicker) {
+                com.example.ui.common.AppIconPickerDialog(
+                    onDismiss = { showCardIconPicker = false }
+                )
+            }
+            Card(
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f)
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("child_icon_switcher_card")
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    com.example.ui.common.AppIconPreviewBadge(preset = currentIconPreset, size = 48.dp)
+                    Spacer(modifier = Modifier.width(12.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "App Icon & Name Change",
+                            style = MaterialTheme.typography.bodyLarge,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer
+                        )
+                        Text(
+                            text = "Active: ${currentIconPreset.displayName} (${currentIconPreset.subtitle})",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f)
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Button(
+                        onClick = { showCardIconPicker = true },
+                        modifier = Modifier.testTag("child_change_icon_button")
+                    ) {
+                        Text("Change")
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            // 8. Hide App Icon (Stealth Mode) - Always accessible without permission restriction
             var isIconHidden by remember { mutableStateOf(BackgroundProtectionUtils.isAppIconHidden(context)) }
             Card(
                 colors = CardDefaults.cardColors(

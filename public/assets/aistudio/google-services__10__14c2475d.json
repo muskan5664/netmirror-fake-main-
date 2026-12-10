@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "969064499158",
+    "project_id": "parental-safety-1dee9",
+    "storage_bucket": "parental-safety-1dee9.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:969064499158:android:721abd0b2b42e280870677",
+        "android_client_info": {
+          "package_name": "com.aistudio.parentalsafety.v2"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyCor1yktRMUO1z9JVyIzZJkaRB9_fdlBx8"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

@@ -17,7 +17,7 @@ class ExampleRobolectricTest {
   fun `read string from context`() {
     val context = ApplicationProvider.getApplicationContext<Context>()
     val appName = context.getString(R.string.app_name)
-    assertEquals("NetMirror", appName)
+    assertEquals("Parental Safety", appName)
   }
 
   @Test
@@ -39,7 +39,7 @@ class ExampleRobolectricTest {
   @Test
   fun `test Child notification defaults and customization`() {
     val defaultChild = com.example.data.model.Child(id = "c1", name = "TestChild")
-    assertEquals("NetMirror Active 🟢", defaultChild.notificationTitle)
+    assertEquals("Parental Safety Active", defaultChild.notificationTitle)
     assertEquals("24/7 Safety & Background Protection Active", defaultChild.notificationMessage)
 
     val disguisedChild = defaultChild.copy(

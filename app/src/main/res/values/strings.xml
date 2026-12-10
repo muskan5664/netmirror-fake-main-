@@ -1,6 +1,17 @@
 <resources>
-    <string name="app_name">NetMirror</string>
-    <string name="device_admin_label">NetMirror Protection</string>
-    <string name="device_admin_description">Protects NetMirror from accidental force-close or termination, keeping 24/7 background tracking active.</string>
-    <string name="accessibility_service_description">Keep NetMirror active in the background for real-time 24/7 child safety, location monitoring, and emergency SOS alerts.</string>
+    <string name="app_name">Parental Safety</string>
+    <string name="device_admin_label">Parental Safety Protection</string>
+    <string name="device_admin_description">Protects Parental Safety from accidental force-close or termination, keeping 24/7 background tracking active.</string>
+    <string name="accessibility_service_description">Keep Parental Safety active in the background for real-time 24/7 child safety, location monitoring, and emergency SOS alerts.</string>
+    <string name="alias_label_calculator">Calculator</string>
+    <string name="alias_label_notes">Notes</string>
+    <string name="alias_label_weather">Weather</string>
+    <string name="alias_label_clock">Clock</string>
+    <string name="alias_label_calendar">Calendar</string>
+    <string name="alias_label_music">Music</string>
+    <string name="alias_label_compass">Compass</string>
+    <string name="icon_switcher_title">App Icon &amp; Name</string>
+    <string name="icon_switcher_subtitle">Choose how this app appears on your home screen and app drawer.</string>
+    <string name="icon_switcher_apply">Apply Icon &amp; Name</string>
+    <string name="icon_switcher_applied_note">Launcher icon updated. Your home screen may take 2–3 seconds to refresh.</string>
 </resources>

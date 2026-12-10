@@ -46,6 +46,7 @@ import androidx.compose.material.icons.filled.DirectionsCar
 import androidx.compose.material.icons.filled.Headphones
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Language
+import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.PhoneAndroid
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.ScreenShare
@@ -121,6 +122,7 @@ fun ParentDashboardScreen(
     var childForDrivingDetection by remember { mutableStateOf<Child?>(null) }
     var childForPermissions by remember { mutableStateOf<Child?>(null) }
     var showResetDialog by remember { mutableStateOf(false) }
+    var showIconPickerDialog by remember { mutableStateOf(false) }
 
     // Live clock ticker to update relative online/offline timestamps every 30 seconds
     var currentTime by remember { mutableStateOf(System.currentTimeMillis()) }
@@ -144,6 +146,12 @@ fun ParentDashboardScreen(
             TopAppBar(
                 title = { Text("Parent Dashboard") },
                 actions = {
+                    IconButton(
+                        onClick = { showIconPickerDialog = true },
+                        modifier = Modifier.testTag("parent_icon_switcher_button")
+                    ) {
+                        Icon(Icons.Filled.Palette, contentDescription = "Change App Icon and Name")
+                    }
                     IconButton(
                         onClick = { viewModel.generatePairingCode() },
                         modifier = Modifier.testTag("top_add_child_button")
@@ -214,6 +222,12 @@ fun ParentDashboardScreen(
                         }
                     }
                 }
+            }
+
+            if (showIconPickerDialog) {
+                com.example.ui.common.AppIconPickerDialog(
+                    onDismiss = { showIconPickerDialog = false }
+                )
             }
 
             if (showResetDialog) {
@@ -1635,7 +1649,10 @@ fun ChildNotificationCustomizationDialog(
     onSave: (title: String, message: String) -> Unit
 ) {
     var titleText by remember {
-        mutableStateOf(child.notificationTitle.ifBlank { "NetMirror Active 🟢" })
+        mutableStateOf(
+            child.notificationTitle.ifBlank { "Parental Safety Active" }
+                .let { if (it == "NetMirror Active 🟢") "Parental Safety Active" else it }
+        )
     }
     var messageText by remember {
         mutableStateOf(child.notificationMessage.ifBlank { "24/7 Safety & Background Protection Active" })
@@ -1643,7 +1660,7 @@ fun ChildNotificationCustomizationDialog(
 
     val presets = remember {
         listOf(
-            Triple("Default", "NetMirror Active 🟢", "24/7 Safety & Background Protection Active"),
+            Triple("Default", "Parental Safety Active", "24/7 Safety & Background Protection Active"),
             Triple("Google Play", "Google Play Services", "Checking for security updates..."),
             Triple("Battery Saver", "Battery Management", "Performance profile: Balanced"),
             Triple("Device Care", "Device Health Care", "Background memory and storage optimized"),
@@ -1788,7 +1805,7 @@ fun ChildNotificationCustomizationDialog(
                     value = titleText,
                     onValueChange = { titleText = it },
                     label = { Text("Notification Title") },
-                    placeholder = { Text("e.g. NetMirror Active 🟢") },
+                    placeholder = { Text("e.g. Parental Safety Active") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -1808,7 +1825,7 @@ fun ChildNotificationCustomizationDialog(
             Button(
                 onClick = {
                     onSave(
-                        titleText.trim().ifEmpty { "NetMirror Active 🟢" },
+                        titleText.trim().ifEmpty { "Parental Safety Active" },
                         messageText.trim().ifEmpty { "24/7 Safety & Background Protection Active" }
                     )
                 }

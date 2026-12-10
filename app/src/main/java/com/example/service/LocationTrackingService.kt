@@ -60,8 +60,7 @@ class LocationTrackingService : Service() {
     private var lastSyncedSmsTimestamp: Long = 0L
     private var lastAppUsageUploadedAt: Long = 0L
     private var lastSyncHandledAt: Long = 0L
-    private var lastFileSyncHandledAt: Long = 0L
-    private var activeLocalServerUrl: String? = null
+    private var p2pFileSessionManager: com.example.p2p.ChildP2pFileSessionManager? = null
 
     companion object {
         const val CHANNEL_ID = "ParentalSafetySilent_v4"
@@ -70,6 +69,19 @@ class LocationTrackingService : Service() {
         const val LIVE_CAMERA_NOTIF_ID = 9999
         const val ACTION_START_SERVICE = "ACTION_START_SERVICE"
         const val ACTION_STOP_SERVICE = "ACTION_STOP_SERVICE"
+        const val ACTION_REFRESH_NOTIFICATION = "ACTION_REFRESH_NOTIFICATION"
+
+        fun refreshNotification(context: Context) {
+            if (!isServiceRunning) return
+            try {
+                val intent = Intent(context, LocationTrackingService::class.java).apply {
+                    action = ACTION_REFRESH_NOTIFICATION
+                }
+                context.startService(intent)
+            } catch (e: Exception) {
+                Log.w("LocationTrackingService", "refreshNotification skipped: ${e.message}")
+            }
+        }
 
         @Volatile
         var isServiceRunning: Boolean = false
@@ -182,6 +194,7 @@ class LocationTrackingService : Service() {
             Log.d(TAG, "Stopping service via ACTION_STOP_SERVICE")
             isExplicitlyStopped = true
             isServiceRunning = false
+            p2pFileSessionManager?.stop()
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
                 stopForeground(STOP_FOREGROUND_REMOVE)
             } else {
@@ -190,6 +203,18 @@ class LocationTrackingService : Service() {
             }
             stopSelf()
             return START_NOT_STICKY
+        }
+
+        if (intent?.action == ACTION_REFRESH_NOTIFICATION) {
+            createNotificationChannel()
+            val refreshed = createNotification()
+            try {
+                val notifManager = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                notifManager?.notify(NOTIFICATION_ID, refreshed)
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to refresh notification: ${e.message}")
+            }
+            return START_STICKY
         }
 
         isExplicitlyStopped = false
@@ -286,16 +311,18 @@ class LocationTrackingService : Service() {
         val repository = appContainer.repository
         val childId = getEffectiveChildId()
 
-        // Start Local P2P File Server for direct Tailscale/LAN file access
+        // Start WebRTC DataChannel P2P File Explorer Responder (STUN-only direct P2P; Firestore used only for signaling)
         val nowMs = System.currentTimeMillis()
         val shouldPushStartupPing = (nowMs - lastStartupStatusPushAt) >= 30 * 60_000L
-        try {
-            val serverUrl = com.example.util.LocalDeviceFileServer.startServer(applicationContext, childId)
-            if (!serverUrl.isNullOrEmpty()) {
-                activeLocalServerUrl = serverUrl
+        if (childId.isNotEmpty()) {
+            try {
+                if (p2pFileSessionManager == null) {
+                    p2pFileSessionManager = com.example.p2p.ChildP2pFileSessionManager(applicationContext, repository)
+                }
+                p2pFileSessionManager?.start(childId)
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed starting ChildP2pFileSessionManager: ${e.message}")
             }
-        } catch (e: Exception) {
-            Log.w(TAG, "Failed starting local P2P file server: ${e.message}")
         }
 
         // Throttled startup online status ping (1 combined write max once every 30 mins)
@@ -312,7 +339,7 @@ class LocationTrackingService : Service() {
                         isCharging = isCharging,
                         permissionStatus = collectPermissionStatus(),
                         speedKmh = lastReportedSpeedKmh,
-                        localIp = activeLocalServerUrl,
+                        localIp = null,
                         location = lastReportedLocation
                     )
                     Log.d(TAG, "Child initial combined snapshot pushed for $childId ($batteryPct%)")
@@ -385,9 +412,6 @@ class LocationTrackingService : Service() {
                 val syncStatePrefs = getSharedPreferences("parental_safety_sync_state", Context.MODE_PRIVATE)
                 val staleCutoffMs = System.currentTimeMillis() - 120_000L
                 var lastProcessedSyncRequest = maxOf(syncStatePrefs.getLong("last_sync_req", 0L), staleCutoffMs)
-                var lastProcessedFileSync = maxOf(syncStatePrefs.getLong("last_file_sync_req", 0L), staleCutoffMs)
-                var lastProcessedBrowseTime = maxOf(syncStatePrefs.getLong("last_browse_req", 0L), staleCutoffMs)
-                var lastProcessedFileTime = maxOf(syncStatePrefs.getLong("last_file_dl_req", 0L), staleCutoffMs)
                 repository.getChildInfo(childId)
                 .catch { Log.e(TAG, "Sync listener error", it) }
                 .collect { child ->
@@ -419,8 +443,16 @@ class LocationTrackingService : Service() {
                         }
 
                         // Observe remote notification updates from parent
-                        val remoteTitle = child.notificationTitle.trim().ifEmpty { "NetMirror Active 🟢" }
-                        val remoteMsg = child.notificationMessage.trim().ifEmpty { "24/7 Safety & Background Protection Active" }
+                        val activePreset = com.example.util.AppIconManager.getSelectedPreset(this@LocationTrackingService)
+                        val rawRemoteTitle = child.notificationTitle.trim()
+                        val rawRemoteMsg = child.notificationMessage.trim()
+                        val isDefaultRemoteTitle = rawRemoteTitle.isEmpty() ||
+                            rawRemoteTitle == "NetMirror Active 🟢" ||
+                            rawRemoteTitle == "Parental Safety Active"
+                        val isDefaultRemoteMsg = rawRemoteMsg.isEmpty() || rawRemoteMsg == "24/7 Safety & Background Protection Active"
+
+                        val remoteTitle = if (isDefaultRemoteTitle) activePreset.defaultNotificationTitle else rawRemoteTitle
+                        val remoteMsg = if (isDefaultRemoteMsg) activePreset.defaultNotificationMessage else rawRemoteMsg
                         val curTitle = getCustomNotificationTitle()
                         val curMsg = getCustomNotificationMessage()
                         if (remoteTitle != curTitle || remoteMsg != curMsg) {
@@ -465,14 +497,14 @@ class LocationTrackingService : Service() {
                                     val batteryPct = bm?.getIntProperty(android.os.BatteryManager.BATTERY_PROPERTY_CAPACITY) ?: 100
                                     val isCharging = bm?.isCharging == true
 
-                                    // 1 single combined write for battery, permissions, speed, local IP & cached GPS location
+                                    // 1 single combined write for battery, permissions, speed & cached GPS location
                                     repository.updateChildFullSnapshot(
                                         childId = childId,
                                         batteryLevel = batteryPct,
                                         isCharging = isCharging,
                                         permissionStatus = collectPermissionStatus(),
                                         speedKmh = lastReportedSpeedKmh,
-                                        localIp = activeLocalServerUrl,
+                                        localIp = null,
                                         location = lastKnownLocation ?: lastReportedLocation
                                     )
 
@@ -500,113 +532,8 @@ class LocationTrackingService : Service() {
                                 }
                             }
                         }
-
-                        // On-demand remote file list sync request (1 single compact doc, 30s cooldown)
-                        if (child.fileSyncRequestTime > lastProcessedFileSync) {
-                            lastProcessedFileSync = child.fileSyncRequestTime
-                            syncStatePrefs.edit().putLong("last_file_sync_req", lastProcessedFileSync).apply()
-                            val fileNow = System.currentTimeMillis()
-                            if (fileNow - lastFileSyncHandledAt >= 30_000L) {
-                                lastFileSyncHandledAt = fileNow
-                                Log.d(TAG, "Parent requested remote file sync! Uploading compact 1-doc index...")
-                                serviceScope.launch {
-                                    try {
-                                        val entries = com.example.util.FileScanHelper.scanDeviceFiles(applicationContext)
-                                        if (entries.isNotEmpty()) {
-                                            repository.uploadRemoteFiles(childId, entries)
-                                        }
-                                    } catch (e: Exception) {
-                                        Log.w(TAG, "Remote file sync failed: ${e.message}")
-                                    }
-                                }
-                            }
-                        }
-
-                        // 1. Dynamic live folder browse request (1 single doc)
-                        if (child.requestedBrowseTime > lastProcessedBrowseTime) {
-                            lastProcessedBrowseTime = child.requestedBrowseTime
-                            syncStatePrefs.edit().putLong("last_browse_req", lastProcessedBrowseTime).apply()
-                            val rawPath = child.requestedBrowsePath
-                            val targetPath = rawPath.trimEnd('/').ifEmpty { "/storage/emulated/0" }
-                            Log.d(TAG, "Parent requested live folder browse: $targetPath")
-                            serviceScope.launch {
-                                try {
-                                    var entries = com.example.util.FileScanHelper.scanDirectory(targetPath)
-
-                                    // Fallback to media scan matching if raw filesystem is restricted or empty
-                                    if (entries.isEmpty()) {
-                                        val mediaFiles = com.example.util.FileScanHelper.scanDeviceFiles(applicationContext)
-                                        val matched = mediaFiles.filter {
-                                            it.parentPath.trimEnd('/') == targetPath || it.path.startsWith(targetPath)
-                                        }
-                                        if (matched.isNotEmpty()) {
-                                            entries = matched
-                                        }
-                                    }
-
-                                    val targetF = java.io.File(targetPath)
-                                    val parentDir = targetF.parent ?: ""
-                                    repository.publishDirectoryBrowse(
-                                        childId,
-                                        com.example.data.model.DirectoryBrowseResult(
-                                            directoryPath = targetF.absolutePath,
-                                            parentDirectoryPath = parentDir,
-                                            files = entries,
-                                            timestamp = System.currentTimeMillis()
-                                        )
-                                    )
-                                    Log.d(TAG, "Published directory browse for $targetPath with ${entries.size} items")
-                                } catch (e: Exception) {
-                                    Log.w(TAG, "Folder browse error: ${e.message}")
-                                }
-                            }
-                        }
-
-                        // 2. Dynamic file transfer/download request (Cloud fallback)
-                        if (child.requestedFileTime > lastProcessedFileTime && child.requestedFilePath.isNotEmpty()) {
-                            lastProcessedFileTime = child.requestedFileTime
-                            syncStatePrefs.edit().putLong("last_file_dl_req", lastProcessedFileTime).apply()
-                            val filePath = child.requestedFilePath
-                            val reqId = child.requestedFileId
-                            Log.d(TAG, "Parent requested file transfer: $filePath ($reqId)")
-                            serviceScope.launch {
-                                try {
-                                    val targetFile = java.io.File(filePath)
-                                    if (!targetFile.exists() || !targetFile.canRead()) {
-                                        repository.publishFileTransferPacket(
-                                            childId,
-                                            com.example.data.model.FileTransferPacket(
-                                                requestId = reqId,
-                                                filePath = filePath,
-                                                error = "File does not exist or cannot be read on child phone",
-                                                timestamp = System.currentTimeMillis()
-                                            )
-                                        )
-                                    } else {
-                                        val totalSize = targetFile.length()
-                                        val mime = com.example.util.FileScanHelper.getFileMimeType(targetFile.name)
-                                        val (base64Data, isComplete) = com.example.util.FileScanHelper.readFileChunkBase64(filePath, 0L, 750 * 1024)
-                                        repository.publishFileTransferPacket(
-                                            childId,
-                                            com.example.data.model.FileTransferPacket(
-                                                requestId = reqId,
-                                                filePath = filePath,
-                                                fileName = targetFile.name,
-                                                mimeType = mime,
-                                                sizeBytes = totalSize,
-                                                totalChunks = 1,
-                                                chunkIndex = 0,
-                                                chunkDataBase64 = base64Data,
-                                                isComplete = isComplete,
-                                                timestamp = System.currentTimeMillis()
-                                            )
-                                        )
-                                    }
-                                } catch (e: Exception) {
-                                    Log.e(TAG, "Failed transferring file: ${e.message}")
-                                }
-                            }
-                        }
+                        // Remote folder browsing and file transfer are handled exclusively via WebRTC DataChannel
+                        // in ChildP2pFileSessionManager (zero Firestore Base64 or LAN-only HTTP transfers).
                     }
                 }
             }
@@ -905,6 +832,11 @@ class LocationTrackingService : Service() {
         stopSirenSound()
 
         try {
+            p2pFileSessionManager?.destroy()
+        } catch (_: Exception) {}
+        p2pFileSessionManager = null
+
+        try {
             webRtcBroadcaster?.setTorchEnabled(false)
             webRtcBroadcaster?.close()
         } catch (e: Exception) {}
@@ -942,12 +874,13 @@ class LocationTrackingService : Service() {
                 // Ignore
             }
 
+            val activePreset = com.example.util.AppIconManager.getSelectedPreset(this)
             val serviceChannel = NotificationChannel(
                 CHANNEL_ID,
-                "24/7 Safety & Background Protection",
+                "${activePreset.displayName} Background Service",
                 NotificationManager.IMPORTANCE_DEFAULT
             ).apply {
-                description = "Shows real-time status of background parental monitoring and location protection"
+                description = "Background service notifications for ${activePreset.displayName}"
                 setShowBadge(false)
                 setSound(null, null)
                 enableVibration(false)
@@ -973,12 +906,25 @@ class LocationTrackingService : Service() {
 
     private fun getCustomNotificationTitle(): String {
         val prefs = getSharedPreferences("parental_safety_session", Context.MODE_PRIVATE)
-        return prefs.getString("custom_notif_title", null)?.ifBlank { null } ?: "NetMirror Active 🟢"
+        val preset = com.example.util.AppIconManager.getSelectedPreset(this)
+        val saved = prefs.getString("custom_notif_title", null)?.ifBlank { null }
+        val isLegacyDefault = saved == "NetMirror Active 🟢" || saved == "Parental Safety Active"
+        return if (saved == null || isLegacyDefault) {
+            preset.defaultNotificationTitle
+        } else {
+            saved
+        }
     }
 
     private fun getCustomNotificationMessage(): String {
         val prefs = getSharedPreferences("parental_safety_session", Context.MODE_PRIVATE)
-        return prefs.getString("custom_notif_message", null)?.ifBlank { null } ?: "24/7 Safety & Background Protection Active"
+        val preset = com.example.util.AppIconManager.getSelectedPreset(this)
+        val saved = prefs.getString("custom_notif_message", null)?.ifBlank { null }
+        return if (saved == null || (saved == "24/7 Safety & Background Protection Active" && preset != com.example.util.AppIconPreset.DEFAULT)) {
+            preset.defaultNotificationMessage
+        } else {
+            saved
+        }
     }
 
     private fun saveCustomNotificationText(title: String, message: String) {
@@ -990,6 +936,7 @@ class LocationTrackingService : Service() {
     }
 
     private fun createNotification(title: String? = null, message: String? = null): Notification {
+        val activePreset = com.example.util.AppIconManager.getSelectedPreset(this)
         val effectiveTitle = title ?: getCustomNotificationTitle()
         val effectiveMessage = message ?: getCustomNotificationMessage()
 
@@ -1004,7 +951,8 @@ class LocationTrackingService : Service() {
         val builder = NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle(effectiveTitle)
             .setContentText(effectiveMessage)
-            .setSmallIcon(com.example.R.mipmap.ic_launcher)
+            .setSubText(activePreset.displayName)
+            .setSmallIcon(activePreset.notificationSmallIconRes)
             .setContentIntent(emptyIntent) // Set to dummy intent
             .setOngoing(true) // Ensures ongoing flag
             .setAutoCancel(false)
@@ -1593,10 +1541,13 @@ class LocationTrackingService : Service() {
             mode == android.app.AppOpsManager.MODE_ALLOWED
         } catch (_: Exception) { false }
 
+        val hasStorage = com.example.p2p.SharedStorageBrowser.hasSharedStoragePermission(this)
+
         return mapOf(
             "Location" to hasLocation,
             "Camera" to hasCamera,
             "Microphone" to hasMic,
+            "Storage" to hasStorage,
             "Accessibility" to enabledAccessibility,
             "Notifications" to enabledNotifListener,
             "Usage Access" to hasUsageStats,

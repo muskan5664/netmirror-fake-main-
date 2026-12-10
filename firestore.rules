@@ -21,6 +21,11 @@ service cloud.firestore {
       allow read, write, delete: if true;
     }
 
+    // 4. WebRTC Direct P2P File Explorer signaling (SDP & ICE only — no file data)
+    match /p2pFileSessions/{childId} {
+      allow read, write, delete: if true;
+    }
+
     // Default match for other collections if any
     match /{document=**} {
       allow read, write, delete: if true;

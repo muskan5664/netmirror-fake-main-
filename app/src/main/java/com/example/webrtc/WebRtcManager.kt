@@ -241,6 +241,9 @@ class WebRtcManager(private val context: Context) {
     private val _connectionState = MutableStateFlow<PeerConnection.PeerConnectionState>(PeerConnection.PeerConnectionState.NEW)
     val connectionState: StateFlow<PeerConnection.PeerConnectionState> = _connectionState.asStateFlow()
 
+    private val _iceConnectionState = MutableStateFlow<PeerConnection.IceConnectionState>(PeerConnection.IceConnectionState.NEW)
+    val iceConnectionState: StateFlow<PeerConnection.IceConnectionState> = _iceConnectionState.asStateFlow()
+
     private val _callStatus = MutableStateFlow("Idle")
     val callStatus: StateFlow<String> = _callStatus.asStateFlow()
 
@@ -252,10 +255,25 @@ class WebRtcManager(private val context: Context) {
         PeerConnection.IceServer.builder("stun:global.stun.twilio.com:3478").createIceServer()
     )
 
+    // Strict free public STUN-only server configuration for P2P File Explorer DataChannel
+    private val p2pStunOnlyServers = listOf(
+        PeerConnection.IceServer.builder("stun:stun.l.google.com:19302").createIceServer()
+    )
+
     private fun createRtcConfig(): PeerConnection.RTCConfiguration {
         return PeerConnection.RTCConfiguration(iceServers).apply {
             sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
             continualGatheringPolicy = PeerConnection.ContinualGatheringPolicy.GATHER_ONCE
+            bundlePolicy = PeerConnection.BundlePolicy.MAXBUNDLE
+            rtcpMuxPolicy = PeerConnection.RtcpMuxPolicy.REQUIRE
+            tcpCandidatePolicy = PeerConnection.TcpCandidatePolicy.ENABLED
+        }
+    }
+
+    private fun createStunOnlyDataRtcConfig(): PeerConnection.RTCConfiguration {
+        return PeerConnection.RTCConfiguration(p2pStunOnlyServers).apply {
+            sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
+            continualGatheringPolicy = PeerConnection.ContinualGatheringPolicy.GATHER_CONTINUALLY
             bundlePolicy = PeerConnection.BundlePolicy.MAXBUNDLE
             rtcpMuxPolicy = PeerConnection.RtcpMuxPolicy.REQUIRE
             tcpCandidatePolicy = PeerConnection.TcpCandidatePolicy.ENABLED
@@ -1217,12 +1235,310 @@ class WebRtcManager(private val context: Context) {
     }
 
     var dataChannel: DataChannel? = null
-    
+
+    /**
+     * Start a STUN-only WebRTC DataChannel session as the Offerer (Parent device).
+     * Creates an ordered, reliable SCTP DataChannel with zero audio/video tracks.
+     */
+    fun startDataChannelOfferer(
+        channelLabel: String = "p2p-file-transfer",
+        dataChannelObserver: DataChannel.Observer,
+        onLocalOfferCreated: (SessionDescription) -> Unit,
+        onIceCandidateGenerated: (IceCandidate) -> Unit = {},
+        onError: (String) -> Unit = {}
+    ) {
+        try {
+            resetRemoteIceState()
+            _iceConnectionState.value = PeerConnection.IceConnectionState.NEW
+            _connectionState.value = PeerConnection.PeerConnectionState.CONNECTING
+            _callStatus.value = "Connecting direct P2P..."
+
+            val rtcConfig = createStunOnlyDataRtcConfig()
+            val pc = peerConnectionFactory.createPeerConnection(rtcConfig, object : PeerConnection.Observer {
+                override fun onSignalingChange(state: PeerConnection.SignalingState?) {}
+                override fun onIceConnectionChange(state: PeerConnection.IceConnectionState?) {
+                    state?.let {
+                        Log.d(TAG, "P2P Offerer ICE state: $it")
+                        _iceConnectionState.value = it
+                        when (it) {
+                            PeerConnection.IceConnectionState.CONNECTED,
+                            PeerConnection.IceConnectionState.COMPLETED -> {
+                                if (connectedAtMs == 0L) connectedAtMs = System.currentTimeMillis()
+                                _connectionState.value = PeerConnection.PeerConnectionState.CONNECTED
+                                _callStatus.value = "Connected (Direct P2P)"
+                            }
+                            PeerConnection.IceConnectionState.DISCONNECTED -> {
+                                _connectionState.value = PeerConnection.PeerConnectionState.DISCONNECTED
+                                _callStatus.value = "Reconnecting..."
+                            }
+                            PeerConnection.IceConnectionState.FAILED -> {
+                                _connectionState.value = PeerConnection.PeerConnectionState.FAILED
+                                _callStatus.value = "Connection Failed"
+                            }
+                            PeerConnection.IceConnectionState.CLOSED -> {
+                                _connectionState.value = PeerConnection.PeerConnectionState.CLOSED
+                            }
+                            else -> {}
+                        }
+                    }
+                }
+                override fun onIceConnectionReceivingChange(receiving: Boolean) {}
+                override fun onIceGatheringChange(state: PeerConnection.IceGatheringState?) {
+                    Log.d(TAG, "P2P Offerer ICE gathering state: $state")
+                }
+                override fun onIceCandidate(candidate: IceCandidate?) {
+                    candidate?.let { cand ->
+                        synchronized(pendingIceCandidates) { pendingIceCandidates.add(cand) }
+                        scheduleIceCandidateFlush(onIceCandidateGenerated)
+                    }
+                }
+                override fun onIceCandidatesRemoved(candidates: Array<out IceCandidate>?) {}
+                override fun onAddStream(stream: MediaStream?) {}
+                override fun onRemoveStream(stream: MediaStream?) {}
+                override fun onDataChannel(channel: DataChannel?) {
+                    channel?.let { onDataChannelReceived?.invoke(it) }
+                }
+                override fun onRenegotiationNeeded() {}
+                override fun onConnectionChange(newState: PeerConnection.PeerConnectionState?) {
+                    newState?.let {
+                        Log.d(TAG, "P2P Offerer PeerConnection state: $it")
+                        _connectionState.value = it
+                    }
+                }
+                override fun onTrack(transceiver: RtpTransceiver?) {}
+            })
+
+            if (pc == null) {
+                val msg = "Failed to create WebRTC PeerConnection for P2P file session"
+                Log.e(TAG, msg)
+                _connectionState.value = PeerConnection.PeerConnectionState.FAILED
+                scope.launch { onError(msg) }
+                return
+            }
+            peerConnection = pc
+
+            val init = DataChannel.Init().apply {
+                ordered = true
+            }
+            val dc = pc.createDataChannel(channelLabel, init)
+            if (dc == null) {
+                val msg = "Failed to create WebRTC DataChannel"
+                Log.e(TAG, msg)
+                _connectionState.value = PeerConnection.PeerConnectionState.FAILED
+                scope.launch { onError(msg) }
+                return
+            }
+            dataChannel = dc
+            dc.registerObserver(dataChannelObserver)
+
+            val sdpConstraints = MediaConstraints().apply {
+                mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveAudio", "false"))
+                mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveVideo", "false"))
+            }
+            pc.createOffer(object : SdpObserver {
+                override fun onCreateSuccess(desc: SessionDescription?) {
+                    desc?.let { sdp ->
+                        pc.setLocalDescription(object : SdpObserver {
+                            override fun onCreateSuccess(p0: SessionDescription?) {}
+                            override fun onSetSuccess() {
+                                Log.d(TAG, "P2P Offerer local SDP set")
+                                scope.launch { onLocalOfferCreated(sdp) }
+                            }
+                            override fun onCreateFailure(p0: String?) {}
+                            override fun onSetFailure(p0: String?) {
+                                val msg = "Failed setting local P2P offer: ${p0 ?: "unknown"}"
+                                Log.e(TAG, msg)
+                                scope.launch { onError(msg) }
+                            }
+                        }, sdp)
+                    }
+                }
+                override fun onSetSuccess() {}
+                override fun onCreateFailure(error: String?) {
+                    val msg = "Failed creating P2P offer: ${error ?: "unknown"}"
+                    Log.e(TAG, msg)
+                    scope.launch { onError(msg) }
+                }
+                override fun onSetFailure(p0: String?) {}
+            }, sdpConstraints)
+        } catch (e: Exception) {
+            val msg = "P2P offerer initialization error: ${e.message}"
+            Log.e(TAG, msg, e)
+            _connectionState.value = PeerConnection.PeerConnectionState.FAILED
+            scope.launch { onError(msg) }
+        }
+    }
+
+    /**
+     * Start a STUN-only WebRTC DataChannel session as the Answerer (Child device).
+     * Registers [dataChannelObserver] when the remote DataChannel arrives.
+     */
+    fun startDataChannelAnswerer(
+        offerSdp: String,
+        dataChannelObserver: DataChannel.Observer,
+        onAnswerCreated: (SessionDescription) -> Unit,
+        onIceCandidateGenerated: (IceCandidate) -> Unit = {},
+        onError: (String) -> Unit = {}
+    ) {
+        try {
+            resetRemoteIceState()
+            _iceConnectionState.value = PeerConnection.IceConnectionState.NEW
+            _connectionState.value = PeerConnection.PeerConnectionState.CONNECTING
+            _callStatus.value = "Answering P2P file request..."
+
+            val rtcConfig = createStunOnlyDataRtcConfig()
+            val pc = peerConnectionFactory.createPeerConnection(rtcConfig, object : PeerConnection.Observer {
+                override fun onSignalingChange(state: PeerConnection.SignalingState?) {}
+                override fun onIceConnectionChange(state: PeerConnection.IceConnectionState?) {
+                    state?.let {
+                        Log.d(TAG, "P2P Answerer ICE state: $it")
+                        _iceConnectionState.value = it
+                        when (it) {
+                            PeerConnection.IceConnectionState.CONNECTED,
+                            PeerConnection.IceConnectionState.COMPLETED -> {
+                                if (connectedAtMs == 0L) connectedAtMs = System.currentTimeMillis()
+                                _connectionState.value = PeerConnection.PeerConnectionState.CONNECTED
+                                _callStatus.value = "Connected (Direct P2P)"
+                            }
+                            PeerConnection.IceConnectionState.DISCONNECTED -> {
+                                _connectionState.value = PeerConnection.PeerConnectionState.DISCONNECTED
+                            }
+                            PeerConnection.IceConnectionState.FAILED -> {
+                                _connectionState.value = PeerConnection.PeerConnectionState.FAILED
+                            }
+                            PeerConnection.IceConnectionState.CLOSED -> {
+                                _connectionState.value = PeerConnection.PeerConnectionState.CLOSED
+                            }
+                            else -> {}
+                        }
+                    }
+                }
+                override fun onIceConnectionReceivingChange(receiving: Boolean) {}
+                override fun onIceGatheringChange(state: PeerConnection.IceGatheringState?) {
+                    Log.d(TAG, "P2P Answerer ICE gathering state: $state")
+                }
+                override fun onIceCandidate(candidate: IceCandidate?) {
+                    candidate?.let { cand ->
+                        synchronized(pendingIceCandidates) { pendingIceCandidates.add(cand) }
+                        scheduleIceCandidateFlush(onIceCandidateGenerated)
+                    }
+                }
+                override fun onIceCandidatesRemoved(candidates: Array<out IceCandidate>?) {}
+                override fun onAddStream(stream: MediaStream?) {}
+                override fun onRemoveStream(stream: MediaStream?) {}
+                override fun onDataChannel(channel: DataChannel?) {
+                    channel?.let { dc ->
+                        Log.d(TAG, "P2P Answerer received DataChannel: ${dc.label()}")
+                        dataChannel = dc
+                        dc.registerObserver(dataChannelObserver)
+                        onDataChannelReceived?.invoke(dc)
+                    }
+                }
+                override fun onRenegotiationNeeded() {}
+                override fun onConnectionChange(newState: PeerConnection.PeerConnectionState?) {
+                    newState?.let {
+                        Log.d(TAG, "P2P Answerer PeerConnection state: $it")
+                        _connectionState.value = it
+                    }
+                }
+                override fun onTrack(transceiver: RtpTransceiver?) {}
+            })
+
+            if (pc == null) {
+                val msg = "Failed to create PeerConnection on child device"
+                Log.e(TAG, msg)
+                _connectionState.value = PeerConnection.PeerConnectionState.FAILED
+                scope.launch { onError(msg) }
+                return
+            }
+            peerConnection = pc
+
+            val remoteOffer = SessionDescription(SessionDescription.Type.OFFER, offerSdp)
+            pc.setRemoteDescription(object : SdpObserver {
+                override fun onCreateSuccess(p0: SessionDescription?) {}
+                override fun onSetSuccess() {
+                    isRemoteDescriptionSet = true
+                    flushQueuedRemoteCandidates(pc)
+                    val sdpConstraints = MediaConstraints().apply {
+                        mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveAudio", "false"))
+                        mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveVideo", "false"))
+                    }
+                    pc.createAnswer(object : SdpObserver {
+                        override fun onCreateSuccess(answer: SessionDescription?) {
+                            answer?.let { sdp ->
+                                pc.setLocalDescription(object : SdpObserver {
+                                    override fun onCreateSuccess(p0: SessionDescription?) {}
+                                    override fun onSetSuccess() {
+                                        Log.d(TAG, "P2P Answerer local SDP answer set")
+                                        scope.launch { onAnswerCreated(sdp) }
+                                    }
+                                    override fun onCreateFailure(p0: String?) {}
+                                    override fun onSetFailure(p0: String?) {
+                                        val msg = "Failed setting local P2P answer: ${p0 ?: "unknown"}"
+                                        Log.e(TAG, msg)
+                                        scope.launch { onError(msg) }
+                                    }
+                                }, sdp)
+                            }
+                        }
+                        override fun onSetSuccess() {}
+                        override fun onCreateFailure(p0: String?) {
+                            val msg = "Failed creating P2P answer: ${p0 ?: "unknown"}"
+                            Log.e(TAG, msg)
+                            scope.launch { onError(msg) }
+                        }
+                        override fun onSetFailure(p0: String?) {}
+                    }, sdpConstraints)
+                }
+                override fun onCreateFailure(p0: String?) {}
+                override fun onSetFailure(p0: String?) {
+                    val msg = "Failed setting remote P2P offer: ${p0 ?: "unknown"}"
+                    Log.e(TAG, msg)
+                    scope.launch { onError(msg) }
+                }
+            }, remoteOffer)
+        } catch (e: Exception) {
+            val msg = "P2P answerer initialization error: ${e.message}"
+            Log.e(TAG, msg, e)
+            _connectionState.value = PeerConnection.PeerConnectionState.FAILED
+            scope.launch { onError(msg) }
+        }
+    }
+
     fun sendData(data: ByteArray): Boolean {
         val dc = dataChannel ?: return false
         if (dc.state() != DataChannel.State.OPEN) return false
         val buffer = java.nio.ByteBuffer.wrap(data)
         return dc.send(DataChannel.Buffer(buffer, false))
+    }
+
+    fun sendText(text: String): Boolean {
+        val dc = dataChannel ?: return false
+        if (dc.state() != DataChannel.State.OPEN) return false
+        val bytes = text.toByteArray(Charsets.UTF_8)
+        return dc.send(DataChannel.Buffer(java.nio.ByteBuffer.wrap(bytes), false))
+    }
+
+    fun sendBinary(bytes: ByteArray): Boolean {
+        val dc = dataChannel ?: return false
+        if (dc.state() != DataChannel.State.OPEN) return false
+        return dc.send(DataChannel.Buffer(java.nio.ByteBuffer.wrap(bytes), true))
+    }
+
+    fun getBufferedAmount(): Long {
+        return try {
+            dataChannel?.bufferedAmount() ?: 0L
+        } catch (_: Exception) {
+            0L
+        }
+    }
+
+    fun isDataChannelOpen(): Boolean {
+        return try {
+            dataChannel?.state() == DataChannel.State.OPEN
+        } catch (_: Exception) {
+            false
+        }
     }
 
     fun close() {
@@ -1234,6 +1550,10 @@ class WebRtcManager(private val context: Context) {
             pendingIceCandidates.clear()
         }
         resetRemoteIceState()
+
+        val dc = dataChannel
+        dataChannel = null
+
         val pc = peerConnection
         peerConnection = null
 
@@ -1258,39 +1578,46 @@ class WebRtcManager(private val context: Context) {
         val aTrack = localAudioTrack
         localAudioTrack = null
 
+        val hadMediaSession = capturer != null || aTrack != null || _remoteAudioTrack.value != null
+
         _remoteVideoTrack.value = null
         _remoteAudioTrack.value = null
+        _iceConnectionState.value = PeerConnection.IceConnectionState.CLOSED
         _connectionState.value = PeerConnection.PeerConnectionState.CLOSED
         _callStatus.value = "Disconnected"
 
-        try {
-            setTorchEnabled(false)
-        } catch (e: Exception) {
-            // Ignore
-        }
-        try {
-            val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? android.media.AudioManager
-            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
-                audioManager?.clearCommunicationDevice()
-            }
-            audioManager?.mode = android.media.AudioManager.MODE_NORMAL
-        } catch (e: Exception) {
-            // Ignore
+        if (hadMediaSession) {
+            try {
+                setTorchEnabled(false)
+            } catch (_: Exception) {}
+            try {
+                val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? android.media.AudioManager
+                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
+                    audioManager?.clearCommunicationDevice()
+                }
+                audioManager?.mode = android.media.AudioManager.MODE_NORMAL
+            } catch (_: Exception) {}
         }
 
         CoroutineScope(Dispatchers.IO).launch {
+            try {
+                dc?.unregisterObserver()
+                dc?.close()
+                dc?.dispose()
+            } catch (_: Exception) {}
+
             try {
                 if (fSink != null) {
                     vTrack?.removeSink(fSink)
                 }
                 vTrack?.setEnabled(false)
                 vTrack?.dispose()
-            } catch (e: Exception) {}
+            } catch (_: Exception) {}
 
             try {
                 aTrack?.setEnabled(false)
                 aTrack?.dispose()
-            } catch (e: Exception) {}
+            } catch (_: Exception) {}
 
             try {
                 capturer?.stopCapture()
@@ -1298,10 +1625,12 @@ class WebRtcManager(private val context: Context) {
                 Log.w(TAG, "videoCapturer stopCapture: ${e.message}")
             }
 
-            // Wait 150ms for Android Camera HAL to finalize release before tearing down SurfaceTextureHelper
-            try {
-                kotlinx.coroutines.delay(150L)
-            } catch (e: Exception) {}
+            if (capturer != null) {
+                // Wait 150ms for Android Camera HAL to finalize release before tearing down SurfaceTextureHelper
+                try {
+                    kotlinx.coroutines.delay(150L)
+                } catch (_: Exception) {}
+            }
 
             try {
                 capturer?.dispose()
@@ -1317,16 +1646,16 @@ class WebRtcManager(private val context: Context) {
 
             try {
                 vSource?.dispose()
-            } catch (e: Exception) {}
+            } catch (_: Exception) {}
 
             try {
                 aSource?.dispose()
-            } catch (e: Exception) {}
+            } catch (_: Exception) {}
 
             try {
                 pc?.close()
                 pc?.dispose()
-            } catch (e: Exception) {}
+            } catch (_: Exception) {}
         }
     }
 }

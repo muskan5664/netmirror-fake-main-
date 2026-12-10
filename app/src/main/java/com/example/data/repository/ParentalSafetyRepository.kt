@@ -98,6 +98,14 @@ interface ParentalSafetyRepository {
     suspend fun publishFileTransferPacket(childId: String, packet: com.example.data.model.FileTransferPacket)
     fun observeFileTransfer(childId: String, requestId: String): Flow<com.example.data.model.FileTransferPacket?>
     
+    // WebRTC DataChannel P2P File Explorer Signaling (Firestore signaling ONLY — no file bytes)
+    fun observeP2pFileSession(childId: String): Flow<com.example.data.model.P2pFileSignalingSession?>
+    suspend fun startP2pFileSession(childId: String, sessionId: String, parentId: String, offerSdp: String)
+    suspend fun sendP2pFileAnswer(childId: String, sessionId: String, answerSdp: String)
+    suspend fun sendP2pFileIceCandidates(childId: String, sessionId: String, candidates: List<Map<String, Any>>, isParent: Boolean)
+    suspend fun updateP2pFileSessionStatus(childId: String, sessionId: String, status: String, errorMessage: String = "")
+    suspend fun closeP2pFileSession(childId: String, sessionId: String = "")
+
     // Diagnostics
     suspend fun runConnectionDiagnostic(deviceId: String): com.example.data.model.ConnectionDiagnosticResult
 
