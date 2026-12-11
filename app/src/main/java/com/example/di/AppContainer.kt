@@ -46,8 +46,21 @@ class AppContainer(val context: Context) {
         return sessionPrefs.getString("cached_app_mode", "") == "CHILD"
     }
 
+    val localSyncRepository: com.example.sync.local.LocalSyncRepository by lazy {
+        com.example.sync.local.LocalSyncRepository(context.applicationContext)
+    }
+
     val repository: ParentalSafetyRepository by lazy {
-        ParentalSafetyRepositoryImpl(context.applicationContext, firestore, storage)
+        ParentalSafetyRepositoryImpl(context.applicationContext, firestore, storage, localSyncRepository)
+    }
+
+    val p2pSessionHub: com.example.p2p.ParentP2pSessionHub by lazy {
+        com.example.p2p.ParentP2pSessionHub(
+            context = context.applicationContext,
+            repository = repository,
+            localSyncRepository = localSyncRepository
+        )
     }
 }
+
 

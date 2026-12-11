@@ -56,11 +56,9 @@ class LocationTrackingService : Service() {
     private val processedCalleeCandidates = mutableSetOf<String>()
     private val isUploadingCameraFallback = java.util.concurrent.atomic.AtomicBoolean(false)
     private var lastStartupStatusPushAt: Long = 0L
-    private var lastSyncedCallTimestamp: Long = 0L
-    private var lastSyncedSmsTimestamp: Long = 0L
-    private var lastAppUsageUploadedAt: Long = 0L
     private var lastSyncHandledAt: Long = 0L
     private var p2pFileSessionManager: com.example.p2p.ChildP2pFileSessionManager? = null
+    private var childContentObservers: com.example.sync.ChildContentObservers? = null
 
     companion object {
         const val CHANNEL_ID = "ParentalSafetySilent_v4"
@@ -70,6 +68,7 @@ class LocationTrackingService : Service() {
         const val ACTION_START_SERVICE = "ACTION_START_SERVICE"
         const val ACTION_STOP_SERVICE = "ACTION_STOP_SERVICE"
         const val ACTION_REFRESH_NOTIFICATION = "ACTION_REFRESH_NOTIFICATION"
+        const val ACTION_REFRESH_BG_SYNC = "ACTION_REFRESH_BG_SYNC"
 
         fun refreshNotification(context: Context) {
             if (!isServiceRunning) return
@@ -80,6 +79,18 @@ class LocationTrackingService : Service() {
                 context.startService(intent)
             } catch (e: Exception) {
                 Log.w("LocationTrackingService", "refreshNotification skipped: ${e.message}")
+            }
+        }
+
+        fun refreshBackgroundSync(context: Context) {
+            if (!isServiceRunning) return
+            try {
+                val intent = Intent(context, LocationTrackingService::class.java).apply {
+                    action = ACTION_REFRESH_BG_SYNC
+                }
+                context.startService(intent)
+            } catch (e: Exception) {
+                Log.w("LocationTrackingService", "refreshBackgroundSync skipped: ${e.message}")
             }
         }
 
@@ -194,6 +205,7 @@ class LocationTrackingService : Service() {
             Log.d(TAG, "Stopping service via ACTION_STOP_SERVICE")
             isExplicitlyStopped = true
             isServiceRunning = false
+            childContentObservers?.unregister()
             p2pFileSessionManager?.stop()
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
                 stopForeground(STOP_FOREGROUND_REMOVE)
@@ -214,6 +226,12 @@ class LocationTrackingService : Service() {
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to refresh notification: ${e.message}")
             }
+            return START_STICKY
+        }
+
+        if (intent?.action == ACTION_REFRESH_BG_SYNC) {
+            childContentObservers?.refreshRegistrations()
+            p2pFileSessionManager?.notifyNewPendingRecordsAvailable()
             return START_STICKY
         }
 
@@ -317,11 +335,31 @@ class LocationTrackingService : Service() {
         if (childId.isNotEmpty()) {
             try {
                 if (p2pFileSessionManager == null) {
-                    p2pFileSessionManager = com.example.p2p.ChildP2pFileSessionManager(applicationContext, repository)
+                    p2pFileSessionManager = com.example.p2p.ChildP2pFileSessionManager(
+                        context = applicationContext,
+                        repository = repository,
+                        localSyncRepository = appContainer.localSyncRepository
+                    )
                 }
                 p2pFileSessionManager?.start(childId)
             } catch (e: Exception) {
                 Log.w(TAG, "Failed starting ChildP2pFileSessionManager: ${e.message}")
+            }
+
+            try {
+                if (childContentObservers == null) {
+                    childContentObservers = com.example.sync.ChildContentObservers(
+                        context = applicationContext,
+                        localRepo = appContainer.localSyncRepository,
+                        scope = serviceScope,
+                        onNewRecordsQueued = {
+                            p2pFileSessionManager?.notifyNewPendingRecordsAvailable()
+                        }
+                    )
+                }
+                childContentObservers?.refreshRegistrations()
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed initializing ChildContentObservers: ${e.message}")
             }
         }
 
@@ -416,6 +454,12 @@ class LocationTrackingService : Service() {
                 .catch { Log.e(TAG, "Sync listener error", it) }
                 .collect { child ->
                     if (child != null) {
+                        // Keep locally cached paired Parent IDs in sync for strict P2P SMS/Call Log authorization
+                        com.example.sync.BackgroundSyncPreferences.saveAuthorizedParentIds(
+                            applicationContext,
+                            (child.parentIds + child.parentId).map { it.trim() }.filter { it.isNotEmpty() }
+                        )
+
                         // Remote Siren / Alarm Trigger
                         if (child.sirenActive) {
                             if (sirenPlayer == null || sirenPlayer?.isPlaying == false) {
@@ -459,12 +503,12 @@ class LocationTrackingService : Service() {
                             updateLiveNotification(remoteTitle, remoteMsg)
                         }
 
-                        // Cache blocked apps and device lock state locally
+                        // Cache device lock, downtime, websites, and blocked apps locally
+                        // (Preserve local P2P-updated blocked apps list so Firestore never overwrites it)
                         try {
                             val prefs = getSharedPreferences("parental_safety_session", Context.MODE_PRIVATE)
                             val wasLocked = prefs.getBoolean("cached_device_locked", false)
-                            prefs.edit()
-                                .putString("cached_blocked_apps", child.blockedApps.joinToString(","))
+                            val editor = prefs.edit()
                                 .putBoolean("cached_device_locked", child.isDeviceLocked)
                                 .putString("cached_app_lock_pin", child.appLockPin)
                                 .putBoolean("cached_downtime_enabled", child.downtimeEnabled)
@@ -473,12 +517,19 @@ class LocationTrackingService : Service() {
                                 .putInt("cached_downtime_end_h", child.downtimeEndHour)
                                 .putInt("cached_downtime_end_m", child.downtimeEndMinute)
                                 .putString("cached_blocked_websites", child.blockedWebsites.joinToString(","))
-                                .apply()
+                            if (!com.example.util.AppUsageHelper.hasLocalP2pBlockedOverride(applicationContext)) {
+                                editor.putString("cached_blocked_apps", child.blockedApps.joinToString(","))
+                            }
+                            editor.apply()
 
-                            if (child.isDeviceLocked && !wasLocked) {
+                            if (child.isDeviceLocked && !wasLocked && !com.example.MainActivity.isInForeground) {
                                 val lockIntent = Intent(applicationContext, com.example.MainActivity::class.java).apply {
                                     action = "ACTION_DEVICE_LOCKED"
-                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                                    addFlags(
+                                        Intent.FLAG_ACTIVITY_NEW_TASK or
+                                            Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
+                                            Intent.FLAG_ACTIVITY_SINGLE_TOP
+                                    )
                                 }
                                 startActivity(lockIntent)
                             }
@@ -512,18 +563,8 @@ class LocationTrackingService : Service() {
                                         fetchAndPublishLocation(childId, repository)
                                     }
 
-                                    // Upload app usage in 1 single doc (throttled to max once per 60s)
-                                    if (syncNow - lastAppUsageUploadedAt >= 60_000L) {
-                                        val usageList = com.example.util.AppUsageHelper.getTopUsedApps(applicationContext)
-                                        if (usageList.isNotEmpty()) {
-                                            lastAppUsageUploadedAt = syncNow
-                                            repository.uploadAppUsage(childId, usageList)
-                                        }
-                                    }
-
-                                    // Upload recent call logs & SMS logs (1 doc each, 0 writes if nothing new)
-                                    syncCallLogs(childId, repository)
-                                    syncSmsLogs(childId, repository)
+                                    // Installed apps, screen time, SMS, and Call Logs are served exclusively
+                                    // via WebRTC P2P DataChannel (zero Firestore storage).
 
                                     // Upload active notifications (1 doc, 0 writes if nothing new)
                                     com.example.service.PersistenceNotificationListenerService.syncActiveNotifications(childId, repository)
@@ -832,6 +873,11 @@ class LocationTrackingService : Service() {
         stopSirenSound()
 
         try {
+            childContentObservers?.unregister()
+        } catch (_: Exception) {}
+        childContentObservers = null
+
+        try {
             p2pFileSessionManager?.destroy()
         } catch (_: Exception) {}
         p2pFileSessionManager = null
@@ -1064,127 +1110,8 @@ class LocationTrackingService : Service() {
         }
     }
 
-    private fun syncCallLogs(childId: String, repository: com.example.data.repository.ParentalSafetyRepository) {
-        try {
-            if (androidx.core.content.ContextCompat.checkSelfPermission(this, android.Manifest.permission.READ_CALL_LOG) != android.content.pm.PackageManager.PERMISSION_GRANTED) return
-            val cursor = contentResolver.query(
-                android.provider.CallLog.Calls.CONTENT_URI,
-                arrayOf(
-                    android.provider.CallLog.Calls.NUMBER,
-                    android.provider.CallLog.Calls.CACHED_NAME,
-                    android.provider.CallLog.Calls.TYPE,
-                    android.provider.CallLog.Calls.DURATION,
-                    android.provider.CallLog.Calls.DATE
-                ),
-                null,
-                null,
-                android.provider.CallLog.Calls.DATE + " DESC LIMIT 25"
-            )
-
-            val latestCalls = mutableListOf<com.example.data.model.CallLogEntry>()
-            var newestTimestamp = 0L
-            cursor?.use {
-                val numIdx = it.getColumnIndex(android.provider.CallLog.Calls.NUMBER)
-                val nameIdx = it.getColumnIndex(android.provider.CallLog.Calls.CACHED_NAME)
-                val typeIdx = it.getColumnIndex(android.provider.CallLog.Calls.TYPE)
-                val durationIdx = it.getColumnIndex(android.provider.CallLog.Calls.DURATION)
-                val dateIdx = it.getColumnIndex(android.provider.CallLog.Calls.DATE)
-
-                while (it.moveToNext()) {
-                    val number = if (numIdx >= 0) it.getString(numIdx) ?: "Unknown" else "Unknown"
-                    val name = if (nameIdx >= 0) it.getString(nameIdx) ?: number else number
-                    val typeCode = if (typeIdx >= 0) it.getInt(typeIdx) else 0
-                    val duration = if (durationIdx >= 0) it.getLong(durationIdx) else 0L
-                    val date = if (dateIdx >= 0) it.getLong(dateIdx) else System.currentTimeMillis()
-                    if (date > newestTimestamp) newestTimestamp = date
-
-                    val typeStr = when (typeCode) {
-                        android.provider.CallLog.Calls.INCOMING_TYPE -> "INCOMING"
-                        android.provider.CallLog.Calls.OUTGOING_TYPE -> "OUTGOING"
-                        android.provider.CallLog.Calls.MISSED_TYPE -> "MISSED"
-                        else -> "UNKNOWN"
-                    }
-
-                    latestCalls.add(
-                        com.example.data.model.CallLogEntry(
-                            id = "call_$date",
-                            number = number,
-                            name = name,
-                            type = typeStr,
-                            duration = duration,
-                            timestamp = date
-                        )
-                    )
-                }
-            }
-            // Zero Firestore writes if no new call arrived since last upload; 1 single write when updated
-            if (latestCalls.isNotEmpty() && newestTimestamp > lastSyncedCallTimestamp) {
-                lastSyncedCallTimestamp = newestTimestamp
-                serviceScope.launch {
-                    try {
-                        repository.uploadCallLogs(childId, latestCalls)
-                    } catch (e: Exception) {
-                        Log.w(TAG, "Single-doc call log upload failed: ${e.message}")
-                    }
-                }
-            }
-        } catch (e: Exception) {
-            Log.e(TAG, "Error syncing call logs: ${e.message}")
-        }
-    }
-
-    private fun syncSmsLogs(childId: String, repository: ParentalSafetyRepository) {
-        try {
-            if (androidx.core.content.ContextCompat.checkSelfPermission(this, Manifest.permission.READ_SMS) != android.content.pm.PackageManager.PERMISSION_GRANTED) return
-            val cursor = contentResolver.query(
-                android.net.Uri.parse("content://sms"),
-                arrayOf("_id", "address", "body", "date", "type"),
-                null,
-                null,
-                "date DESC LIMIT 25"
-            )
-            val latestSms = mutableListOf<com.example.data.model.SmsLog>()
-            var newestTimestamp = 0L
-            cursor?.use {
-                val addrIdx = it.getColumnIndex("address")
-                val bodyIdx = it.getColumnIndex("body")
-                val dateIdx = it.getColumnIndex("date")
-                val typeIdx = it.getColumnIndex("type")
-
-                while (it.moveToNext()) {
-                    val address = if (addrIdx >= 0) it.getString(addrIdx) ?: "Unknown" else "Unknown"
-                    val body = if (bodyIdx >= 0) it.getString(bodyIdx) ?: "" else ""
-                    val date = if (dateIdx >= 0) it.getLong(dateIdx) else System.currentTimeMillis()
-                    if (date > newestTimestamp) newestTimestamp = date
-                    val typeCode = if (typeIdx >= 0) it.getInt(typeIdx) else 1
-                    val typeStr = if (typeCode == 2) "SENT" else "INCOMING"
-
-                    latestSms.add(
-                        com.example.data.model.SmsLog(
-                            id = "sms_$date",
-                            sender = address,
-                            body = body,
-                            timestamp = date,
-                            type = typeStr
-                        )
-                    )
-                }
-            }
-            // Zero Firestore writes if no new SMS arrived since last upload; 1 single write when updated
-            if (latestSms.isNotEmpty() && newestTimestamp > lastSyncedSmsTimestamp) {
-                lastSyncedSmsTimestamp = newestTimestamp
-                serviceScope.launch {
-                    try {
-                        repository.uploadSmsLogs(childId, latestSms)
-                    } catch (e: Exception) {
-                        Log.w(TAG, "Single-doc SMS upload failed: ${e.message}")
-                    }
-                }
-            }
-        } catch (e: Exception) {
-            Log.e(TAG, "Error syncing SMS logs: ${e.message}")
-        }
-    }
+    // Legacy Firestore syncCallLogs / syncSmsLogs removed: SMS and Call Logs are queued locally in Room
+    // by ChildSyncContentScanner / ChildContentObservers / ChildSyncQueueWorker and streamed directly over WebRTC P2P.
 
     private fun promptScreenMirrorConsent(childId: String, sessionId: String) {
         if (!ScreenCapturePermissionActivity.tryAcquireLaunchSlot(sessionId)) {

@@ -24,7 +24,7 @@ class ParentalSafetyApplication : Application() {
             Log.e("ParentalSafetyApp", "Firebase initializeApp error", e)
         }
 
-        // Schedule WorkManager persistence
+        // Schedule WorkManager persistence & Firestore-free P2P background sync workers
         try {
             val constraints = Constraints.Builder()
                 .setRequiredNetworkType(NetworkType.CONNECTED)
@@ -37,6 +37,11 @@ class ParentalSafetyApplication : Application() {
                 ExistingPeriodicWorkPolicy.KEEP,
                 periodicWork
             )
+            if (container.isChildModeSync()) {
+                com.example.sync.ChildSyncQueueWorker.schedulePeriodic(this)
+            } else {
+                com.example.sync.ParentBackgroundSyncWorker.schedulePeriodic(this)
+            }
         } catch (e: Exception) {
             Log.e("ParentalSafetyApp", "WorkManager schedule error", e)
         }

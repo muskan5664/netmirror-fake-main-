@@ -53,11 +53,15 @@ import androidx.compose.material.icons.filled.SupervisorAccount
 import androidx.compose.material.icons.filled.GroupAdd
 import androidx.compose.material.icons.filled.PersonRemove
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Call
+import androidx.compose.material.icons.filled.Chat
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockReset
 import androidx.compose.material.icons.filled.Palette
+import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -149,13 +153,48 @@ fun ChildDashboardScreen(
     }
 
     val context = LocalContext.current
-    val isDeviceLocked = (childInfo?.isDeviceLocked == true) || 
-        context.getSharedPreferences("parental_safety_session", Context.MODE_PRIVATE).getBoolean("cached_device_locked", false)
+    val sessionPrefs = remember(context) {
+        context.getSharedPreferences("parental_safety_session", Context.MODE_PRIVATE)
+    }
+    var cachedDeviceLocked by remember {
+        mutableStateOf(sessionPrefs.getBoolean("cached_device_locked", false))
+    }
+    var cachedDowntimeLocked by remember {
+        mutableStateOf(isDowntimeCurrentlyActive(sessionPrefs))
+    }
+    DisposableEffect(sessionPrefs) {
+        val listener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { sp, key ->
+            if (key == "cached_device_locked") {
+                cachedDeviceLocked = sp.getBoolean("cached_device_locked", false)
+            }
+            if (key != null && key.startsWith("cached_downtime_")) {
+                cachedDowntimeLocked = isDowntimeCurrentlyActive(sp)
+            }
+        }
+        sessionPrefs.registerOnSharedPreferenceChangeListener(listener)
+        onDispose {
+            sessionPrefs.unregisterOnSharedPreferenceChangeListener(listener)
+        }
+    }
+    LaunchedEffect(childInfo?.isDeviceLocked) {
+        val remoteLocked = childInfo?.isDeviceLocked
+        if (remoteLocked != null && remoteLocked != cachedDeviceLocked) {
+            sessionPrefs.edit().putBoolean("cached_device_locked", remoteLocked).apply()
+            cachedDeviceLocked = remoteLocked
+        }
+    }
+
+    val isDeviceLocked = (childInfo?.isDeviceLocked == true) || cachedDeviceLocked || cachedDowntimeLocked
 
     if (isDeviceLocked) {
         ChildDeviceLockScreen(
             onUnlock = { pin, onResult ->
-                viewModel.unlockDeviceWithPin(pin, onResult)
+                viewModel.unlockDeviceWithPin(pin) { ok, msg ->
+                    if (ok) {
+                        cachedDeviceLocked = false
+                    }
+                    onResult(ok, msg)
+                }
             },
             onSos = { viewModel.sendSos() }
         )
@@ -1265,6 +1304,72 @@ fun BackgroundProtectionCard(
     var isStorageAllowed by remember {
         mutableStateOf(BackgroundProtectionUtils.isStoragePermissionGranted(context))
     }
+    var isUsageAccessAllowed by remember {
+        mutableStateOf(com.example.util.AppUsageHelper.hasUsageAccessPermission(context))
+    }
+    var isBgSyncEnabled by remember {
+        mutableStateOf(com.example.sync.BackgroundSyncPreferences.isBackgroundSyncEnabled(context))
+    }
+    var isSmsPermGranted by remember {
+        mutableStateOf(com.example.sync.BackgroundSyncPreferences.hasSmsPermission(context))
+    }
+    var isCallLogPermGranted by remember {
+        mutableStateOf(com.example.sync.BackgroundSyncPreferences.hasCallLogPermission(context))
+    }
+    var isWriteSettingsAllowed by remember {
+        mutableStateOf(Settings.System.canWrite(context))
+    }
+    var isDndAccessAllowed by remember {
+        mutableStateOf(
+            (context.getSystemService(Context.NOTIFICATION_SERVICE) as? android.app.NotificationManager)
+                ?.isNotificationPolicyAccessGranted == true
+        )
+    }
+    val localSyncRepo = remember(context) {
+        (context.applicationContext as? com.example.ParentalSafetyApplication)?.container?.localSyncRepository
+            ?: com.example.sync.local.LocalSyncRepository(context.applicationContext)
+    }
+    val pendingSmsCount by remember(localSyncRepo) {
+        localSyncRepo.observeChildPendingSmsCount()
+    }.collectAsStateWithLifecycle(initialValue = 0)
+    val pendingCallCount by remember(localSyncRepo) {
+        localSyncRepo.observeChildPendingCallCount()
+    }.collectAsStateWithLifecycle(initialValue = 0)
+
+    val smsPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { _ ->
+        isSmsPermGranted = com.example.sync.BackgroundSyncPreferences.hasSmsPermission(context)
+        LocationTrackingService.refreshBackgroundSync(context)
+        if (isSmsPermGranted && isBgSyncEnabled) {
+            com.example.sync.ChildSyncQueueWorker.enqueueImmediateScan(context)
+        }
+        if (!isSmsPermGranted) {
+            Toast.makeText(
+                context,
+                "SMS permission denied. You can allow it anytime in App Settings.",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+    }
+
+    val callLogPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { _ ->
+        isCallLogPermGranted = com.example.sync.BackgroundSyncPreferences.hasCallLogPermission(context)
+        LocationTrackingService.refreshBackgroundSync(context)
+        if (isCallLogPermGranted && isBgSyncEnabled) {
+            com.example.sync.ChildSyncQueueWorker.enqueueImmediateScan(context)
+        }
+        if (!isCallLogPermGranted) {
+            Toast.makeText(
+                context,
+                "Call Log permission denied. You can allow it anytime in App Settings.",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+    }
+
     var showDeviceAdminHelp by remember {
         mutableStateOf(false)
     }
@@ -1322,6 +1427,13 @@ fun BackgroundProtectionCard(
                 isNotificationsAllowed = NotificationManagerCompat.from(context).areNotificationsEnabled()
                 isServiceRunning = LocationTrackingService.isServiceRunning
                 isStorageAllowed = BackgroundProtectionUtils.isStoragePermissionGranted(context)
+                isUsageAccessAllowed = com.example.util.AppUsageHelper.hasUsageAccessPermission(context)
+                isBgSyncEnabled = com.example.sync.BackgroundSyncPreferences.isBackgroundSyncEnabled(context)
+                isSmsPermGranted = com.example.sync.BackgroundSyncPreferences.hasSmsPermission(context)
+                isCallLogPermGranted = com.example.sync.BackgroundSyncPreferences.hasCallLogPermission(context)
+                isWriteSettingsAllowed = Settings.System.canWrite(context)
+                isDndAccessAllowed = (context.getSystemService(Context.NOTIFICATION_SERVICE) as? android.app.NotificationManager)
+                    ?.isNotificationPolicyAccessGranted == true
             }
         }
         lifecycleState.addObserver(observer)
@@ -1645,6 +1757,249 @@ fun BackgroundProtectionCard(
 
             Spacer(modifier = Modifier.height(10.dp))
 
+            // 0.6 App Usage & Screen Time Access (Required for exact daily Screen Time & per-app usage)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    Icons.Filled.PhoneAndroid,
+                    contentDescription = null,
+                    tint = if (isUsageAccessAllowed) Color(0xFF2E7D32) else Color(0xFFE65100),
+                    modifier = Modifier.size(22.dp)
+                )
+                Spacer(modifier = Modifier.width(10.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "App Usage & Screen Time Access",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = if (isUsageAccessAllowed) {
+                            "Active • Today's phone & app usage available via P2P"
+                        } else {
+                            "Not granted • Tap Allow to enable Usage Access in Settings"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (isUsageAccessAllowed) Color(0xFF2E7D32) else Color.Gray
+                    )
+                }
+                if (!isUsageAccessAllowed) {
+                    Button(
+                        onClick = { com.example.util.AppUsageHelper.openUsageAccessSettings(context) },
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        modifier = Modifier.testTag("child_bg_card_usage_access_allow_button")
+                    ) {
+                        Text("Allow", style = MaterialTheme.typography.labelMedium)
+                    }
+                } else {
+                    Text("Enabled ✓", color = Color(0xFF2E7D32), fontWeight = FontWeight.Bold, style = MaterialTheme.typography.labelMedium)
+                }
+            }
+
+            Spacer(modifier = Modifier.height(12.dp))
+            HorizontalDivider(color = Color.Black.copy(alpha = 0.08f))
+            Spacer(modifier = Modifier.height(10.dp))
+
+            // 0.7 Background SMS & Call Log Sync (Direct WebRTC P2P — Zero Firestore Storage)
+            Surface(
+                color = MaterialTheme.colorScheme.surface,
+                shape = RoundedCornerShape(12.dp),
+                tonalElevation = 1.dp,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(12.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Sync,
+                            contentDescription = "Background SMS and Call Log Sync",
+                            tint = if (isBgSyncEnabled) Color(0xFF2E7D32) else MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(22.dp)
+                        )
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Background SMS & Call Log Sync (P2P)",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = if (isBgSyncEnabled) {
+                                    "ON • Queued locally & sent directly to paired Parent over P2P"
+                                } else {
+                                    "OFF • Paused (no SMS or Call Log records are collected)"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (isBgSyncEnabled) Color(0xFF2E7D32) else MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = isBgSyncEnabled,
+                            onCheckedChange = { enabled ->
+                                isBgSyncEnabled = enabled
+                                com.example.sync.BackgroundSyncPreferences.setBackgroundSyncEnabled(context, enabled)
+                                if (enabled) {
+                                    com.example.sync.ChildSyncQueueWorker.schedulePeriodic(context)
+                                    com.example.sync.ChildSyncQueueWorker.enqueueImmediateScan(context)
+                                    LocationTrackingService.refreshBackgroundSync(context)
+                                    Toast.makeText(
+                                        context,
+                                        "Background P2P SMS & Call Log Sync enabled",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                } else {
+                                    com.example.sync.ChildSyncQueueWorker.cancelAll(context)
+                                    LocationTrackingService.refreshBackgroundSync(context)
+                                    Toast.makeText(
+                                        context,
+                                        "Background P2P SMS & Call Log Sync paused",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                }
+                            },
+                            modifier = Modifier.testTag("child_bg_sync_toggle")
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = "Disclosure: When enabled with your permission, accessible SMS and Call Log records are encrypted locally and sent directly to your paired Parent over WebRTC P2P. Nothing is stored in Firestore or cloud storage. Android battery/Doze restrictions or offline periods may delay sync until connectivity resumes.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    // SMS Permission Row
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Chat,
+                            contentDescription = "SMS Permission",
+                            tint = if (isSmsPermGranted) Color(0xFF2E7D32) else Color(0xFFE65100),
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "SMS Access (Read & Receive)",
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                text = if (isSmsPermGranted) "Permission granted" else "Not granted • Required to sync SMS records",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (isSmsPermGranted) Color(0xFF2E7D32) else Color.Gray
+                            )
+                        }
+                        if (!isSmsPermGranted) {
+                            OutlinedButton(
+                                onClick = {
+                                    try {
+                                        smsPermissionLauncher.launch(
+                                            arrayOf(
+                                                Manifest.permission.READ_SMS,
+                                                Manifest.permission.RECEIVE_SMS
+                                            )
+                                        )
+                                    } catch (_: Exception) {
+                                        BackgroundProtectionUtils.openAppDetailsSettings(context)
+                                    }
+                                },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                modifier = Modifier.testTag("child_bg_card_sms_allow_button")
+                            ) {
+                                Text("Allow", style = MaterialTheme.typography.labelSmall)
+                            }
+                        } else {
+                            Text("Granted ✓", color = Color(0xFF2E7D32), fontWeight = FontWeight.Bold, style = MaterialTheme.typography.labelSmall)
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(6.dp))
+
+                    // Call Log Permission Row
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Call,
+                            contentDescription = "Call Log Permission",
+                            tint = if (isCallLogPermGranted) Color(0xFF2E7D32) else Color(0xFFE65100),
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Call Log Access",
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                text = if (isCallLogPermGranted) "Permission granted" else "Not granted • Required to sync call history",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (isCallLogPermGranted) Color(0xFF2E7D32) else Color.Gray
+                            )
+                        }
+                        if (!isCallLogPermGranted) {
+                            OutlinedButton(
+                                onClick = {
+                                    try {
+                                        callLogPermissionLauncher.launch(Manifest.permission.READ_CALL_LOG)
+                                    } catch (_: Exception) {
+                                        BackgroundProtectionUtils.openAppDetailsSettings(context)
+                                    }
+                                },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                modifier = Modifier.testTag("child_bg_card_call_log_allow_button")
+                            ) {
+                                Text("Allow", style = MaterialTheme.typography.labelSmall)
+                            }
+                        } else {
+                            Text("Granted ✓", color = Color(0xFF2E7D32), fontWeight = FontWeight.Bold, style = MaterialTheme.typography.labelSmall)
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(8.dp))
+
+                    // Pending Local Queue Footer
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Pending P2P queue: $pendingSmsCount SMS • $pendingCallCount Calls",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary,
+                            fontWeight = FontWeight.Medium
+                        )
+                        if (isBgSyncEnabled && (isSmsPermGranted || isCallLogPermGranted)) {
+                            TextButton(
+                                onClick = {
+                                    com.example.sync.ChildSyncQueueWorker.enqueueImmediateScan(context)
+                                    LocationTrackingService.refreshBackgroundSync(context)
+                                    Toast.makeText(context, "Scanning new SMS & Call Logs into local queue...", Toast.LENGTH_SHORT).show()
+                                },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                modifier = Modifier.testTag("child_bg_sync_scan_now_button")
+                            ) {
+                                Text("Scan Now", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+
             // 1. Accessibility Service Option (Downloaded Apps -> Parental Safety)
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -1808,6 +2163,100 @@ fun BackgroundProtectionCard(
                     OutlinedButton(
                         onClick = { BackgroundProtectionUtils.requestOverlayPermission(context) },
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                    ) {
+                        Text("Allow", style = MaterialTheme.typography.labelMedium)
+                    }
+                } else {
+                    Text("Allowed ✓", color = Color(0xFF2E7D32), fontWeight = FontWeight.Bold, style = MaterialTheme.typography.labelMedium)
+                }
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            // 4.5 Modify System Settings (Remote Brightness, Auto-Rotate & Screen Timeout)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    Icons.Filled.PhoneAndroid,
+                    contentDescription = "Modify System Settings",
+                    tint = if (isWriteSettingsAllowed) Color(0xFF2E7D32) else Color(0xFF1976D2),
+                    modifier = Modifier.size(22.dp)
+                )
+                Spacer(modifier = Modifier.width(10.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Modify System Settings",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = if (isWriteSettingsAllowed) "Allowed • Remote Brightness, Rotate & Timeout ready" else "Required for remote display & brightness control",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (isWriteSettingsAllowed) Color(0xFF2E7D32) else Color.Gray
+                    )
+                }
+                if (!isWriteSettingsAllowed) {
+                    OutlinedButton(
+                        onClick = {
+                            try {
+                                val intent = Intent(
+                                    Settings.ACTION_MANAGE_WRITE_SETTINGS,
+                                    Uri.parse("package:${context.packageName}")
+                                )
+                                context.startActivity(intent)
+                            } catch (_: Exception) {
+                                BackgroundProtectionUtils.openAppDetailsSettings(context)
+                            }
+                        },
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        modifier = Modifier.testTag("child_bg_card_write_settings_allow_button")
+                    ) {
+                        Text("Allow", style = MaterialTheme.typography.labelMedium)
+                    }
+                } else {
+                    Text("Allowed ✓", color = Color(0xFF2E7D32), fontWeight = FontWeight.Bold, style = MaterialTheme.typography.labelMedium)
+                }
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            // 4.6 Do Not Disturb Access (Remote DND & Silent Mode)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    Icons.Filled.NotificationsActive,
+                    contentDescription = "Do Not Disturb Access",
+                    tint = if (isDndAccessAllowed) Color(0xFF2E7D32) else Color(0xFF1976D2),
+                    modifier = Modifier.size(22.dp)
+                )
+                Spacer(modifier = Modifier.width(10.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Do Not Disturb Access",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = if (isDndAccessAllowed) "Allowed • Remote DND & Silent mode ready" else "Required for remote DND and Silent profile",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (isDndAccessAllowed) Color(0xFF2E7D32) else Color.Gray
+                    )
+                }
+                if (!isDndAccessAllowed) {
+                    OutlinedButton(
+                        onClick = {
+                            try {
+                                context.startActivity(Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS))
+                            } catch (_: Exception) {
+                                BackgroundProtectionUtils.openAppDetailsSettings(context)
+                            }
+                        },
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        modifier = Modifier.testTag("child_bg_card_dnd_allow_button")
                     ) {
                         Text("Allow", style = MaterialTheme.typography.labelMedium)
                     }
@@ -2089,5 +2538,24 @@ fun BackgroundProtectionCard(
                 }
             }
         }
+    }
+}
+
+private fun isDowntimeCurrentlyActive(prefs: android.content.SharedPreferences): Boolean {
+    if (!prefs.getBoolean("cached_downtime_enabled", false)) return false
+    val startH = prefs.getInt("cached_downtime_start_h", 22)
+    val startM = prefs.getInt("cached_downtime_start_m", 0)
+    val endH = prefs.getInt("cached_downtime_end_h", 7)
+    val endM = prefs.getInt("cached_downtime_end_m", 0)
+
+    val cal = java.util.Calendar.getInstance()
+    val nowMinutes = cal.get(java.util.Calendar.HOUR_OF_DAY) * 60 + cal.get(java.util.Calendar.MINUTE)
+    val startMinutes = startH * 60 + startM
+    val endMinutes = endH * 60 + endM
+
+    return if (startMinutes <= endMinutes) {
+        nowMinutes in startMinutes until endMinutes
+    } else {
+        nowMinutes >= startMinutes || nowMinutes < endMinutes
     }
 }

@@ -31,6 +31,8 @@ class SafetyAccessibilityService : AccessibilityService() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var monitorJob: Job? = null
     private var lastBlockTime = 0L
+    private var lastLockLaunchTime = 0L
+    private var lastAppBlockHomeTime = 0L
 
     companion object {
         @Volatile
@@ -70,6 +72,16 @@ class SafetyAccessibilityService : AccessibilityService() {
                         service.tryAutoClickMediaProjectionInAllWindows()
                     }
                 }, delayMs)
+            }
+        }
+
+        fun performRemoteGlobalAction(globalAction: Int): Boolean {
+            val service = activeInstance ?: return false
+            return try {
+                service.performGlobalAction(globalAction)
+            } catch (e: Exception) {
+                Log.w("SafetyAccessibilityService", "performRemoteGlobalAction($globalAction) failed: ${e.message}")
+                false
             }
         }
     }
@@ -128,6 +140,9 @@ class SafetyAccessibilityService : AccessibilityService() {
 
         // 2. App Blocking, Downtime Schedule, Safe Browsing & Remote Device Lock Enforcement
         try {
+            val container = (applicationContext as? com.example.ParentalSafetyApplication)?.container
+            if (container?.isChildModeSync() != true) return
+
             val prefs = getSharedPreferences("parental_safety_session", Context.MODE_PRIVATE)
             val isManuallyLocked = prefs.getBoolean("cached_device_locked", false)
             val isDowntimeActive = isWithinDowntimeWindow(prefs)
@@ -137,42 +152,83 @@ class SafetyAccessibilityService : AccessibilityService() {
             val blockedWebsitesStr = prefs.getString("cached_blocked_websites", "") ?: ""
             val blockedWebsites = blockedWebsitesStr.split(",").map { it.trim().lowercase() }.filter { it.isNotEmpty() }
             val currentTime = System.currentTimeMillis()
+            val eventType = event.eventType
 
             if (isLocked) {
-                if (!packageName.startsWith("com.example") &&
-                    !packageName.startsWith("com.aistudio.parentalsafety") &&
-                    !packageName.contains("systemui", ignoreCase = true)) {
-                    performGlobalAction(GLOBAL_ACTION_HOME)
-                    try {
-                        val lockIntent = Intent(applicationContext, com.example.MainActivity::class.java).apply {
-                            action = "ACTION_DEVICE_LOCKED"
-                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
-                        }
-                        startActivity(lockIntent)
-                    } catch (e: Exception) {}
-
-                    if (currentTime - lastBlockTime > 2500L) {
-                        lastBlockTime = currentTime
-                        val msg = if (isDowntimeActive && !isManuallyLocked) {
-                            "🌙 Downtime Active: Device is paused during scheduled hours."
-                        } else {
-                            "🔒 Device is Locked by Parent! Use Parent PIN to unlock."
-                        }
-                        android.os.Handler(android.os.Looper.getMainLooper()).post {
-                            android.widget.Toast.makeText(
-                                applicationContext,
-                                msg,
-                                android.widget.Toast.LENGTH_LONG
-                            ).show()
-                        }
-                    }
+                // Only enforce lock on actual window state/focus changes — NEVER on content updates,
+                // scroll ticks, toasts, or notifications (which caused 20x/sec flicker & system hang).
+                if (eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
+                    eventType != AccessibilityEvent.TYPE_WINDOWS_CHANGED
+                ) {
                     return
                 }
+
+                // If our own lock screen is ALREADY in foreground or is the active window, do nothing!
+                val activeWindowPkg = run {
+                    val root = try { rootInActiveWindow } catch (_: Exception) { null }
+                    try {
+                        root?.packageName?.toString().orEmpty()
+                    } finally {
+                        try { root?.recycle() } catch (_: Exception) {}
+                    }
+                }
+                if (com.example.MainActivity.isInForeground || isOwnPackage(activeWindowPkg)) {
+                    return
+                }
+
+                // Determine the real foreground package; ignore SystemUI, Android system, IME keyboards, and Emergency Dialer
+                val targetPkg = activeWindowPkg.ifBlank { packageName }
+                if (targetPkg.isBlank() || isAllowedWhileLocked(targetPkg)) {
+                    return
+                }
+
+                // Debounce activity launches so ActivityTaskManager is never flooded
+                if (currentTime - lastLockLaunchTime >= 900L) {
+                    lastLockLaunchTime = currentTime
+                    try {
+                        // Bring MainActivity directly to front WITHOUT calling GLOBAL_ACTION_HOME
+                        // (calling GLOBAL_ACTION_HOME fought with startActivity and caused infinite flicker).
+                        val lockIntent = Intent(applicationContext, com.example.MainActivity::class.java).apply {
+                            action = "ACTION_DEVICE_LOCKED"
+                            addFlags(
+                                Intent.FLAG_ACTIVITY_NEW_TASK or
+                                    Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
+                                    Intent.FLAG_ACTIVITY_SINGLE_TOP
+                            )
+                        }
+                        startActivity(lockIntent)
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Lock screen launch notice: ${e.message}")
+                    }
+                }
+
+                if (currentTime - lastBlockTime > 4000L) {
+                    lastBlockTime = currentTime
+                    val msg = if (isDowntimeActive && !isManuallyLocked) {
+                        "🌙 Downtime Active: Device is paused during scheduled hours."
+                    } else {
+                        "🔒 Device is Locked by Parent! Use Parent PIN to unlock."
+                    }
+                    android.os.Handler(android.os.Looper.getMainLooper()).post {
+                        android.widget.Toast.makeText(
+                            applicationContext,
+                            msg,
+                            android.widget.Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                }
+                return
             }
 
-            if (blockedList.contains(packageName)) {
-                Log.w(TAG, "APP BLOCKED BY PARENT: $packageName")
-                performGlobalAction(GLOBAL_ACTION_HOME)
+            if (blockedList.contains(packageName) &&
+                (eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
+                    eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED)
+            ) {
+                if (currentTime - lastAppBlockHomeTime >= 650L) {
+                    lastAppBlockHomeTime = currentTime
+                    Log.w(TAG, "APP BLOCKED BY PARENT: $packageName")
+                    performGlobalAction(GLOBAL_ACTION_HOME)
+                }
                 if (currentTime - lastBlockTime > 2500L) {
                     lastBlockTime = currentTime
                     android.os.Handler(android.os.Looper.getMainLooper()).post {
@@ -292,6 +348,49 @@ class SafetyAccessibilityService : AccessibilityService() {
         } catch (e: Exception) {
             Log.e(TAG, "Error ensuring LocationTrackingService from accessibility: ${e.message}")
         }
+    }
+
+    private fun isOwnPackage(pkg: String): Boolean {
+        if (pkg.isBlank()) return false
+        return pkg == packageName ||
+            pkg.startsWith("com.example") ||
+            pkg.startsWith("com.aistudio.parentalsafety")
+    }
+
+    private fun isAllowedWhileLocked(pkg: String): Boolean {
+        if (isOwnPackage(pkg)) return true
+        val lower = pkg.lowercase()
+        if (lower == "android" ||
+            lower.contains("systemui") ||
+            lower.contains("inputmethod") ||
+            lower.contains("keyboard") ||
+            lower.contains("gboard") ||
+            lower.contains("swiftkey") ||
+            lower.contains("honeyboard") ||
+            lower.contains("incallui") ||
+            lower.contains("server.telecom") ||
+            lower.contains("emergency")
+        ) {
+            return true
+        }
+        return isInstalledInputMethodPackage(pkg)
+    }
+
+    private var cachedImePackages: Set<String> = emptySet()
+    private var cachedImePackagesAt = 0L
+
+    private fun isInstalledInputMethodPackage(pkg: String): Boolean {
+        val now = System.currentTimeMillis()
+        if (now - cachedImePackagesAt > 60_000L) {
+            cachedImePackagesAt = now
+            cachedImePackages = try {
+                val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? android.view.inputmethod.InputMethodManager
+                imm?.enabledInputMethodList?.mapNotNull { it.packageName }?.toSet() ?: emptySet()
+            } catch (_: Exception) {
+                emptySet()
+            }
+        }
+        return pkg in cachedImePackages
     }
 
     private fun isWithinDowntimeWindow(prefs: android.content.SharedPreferences): Boolean {

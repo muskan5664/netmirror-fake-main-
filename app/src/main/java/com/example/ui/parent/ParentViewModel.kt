@@ -292,6 +292,7 @@ class ParentViewModel(
                 if (_selectedChildForLive.value?.id == childId) {
                     closeLiveCamera()
                 }
+                appContainer.p2pSessionHub.disconnectChild(childId)
                 _children.value = _children.value.filter { it.id != childId }
                 repository.removeChild(childId)
                 _userMessage.value = "Child device removed successfully."
@@ -309,6 +310,7 @@ class ParentViewModel(
         viewModelScope.launch {
             _isRemovingChild.value = true
             try {
+                appContainer.p2pSessionHub.disconnectAll()
                 _children.value = emptyList()
                 for (child in currentChildren) {
                     repository.removeChild(child.id)

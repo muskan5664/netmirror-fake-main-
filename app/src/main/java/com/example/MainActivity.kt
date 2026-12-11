@@ -133,8 +133,29 @@ class MainActivity : ComponentActivity() {
     }
   }
 
+  companion object {
+    @Volatile
+    var isInForeground: Boolean = false
+      private set
+  }
+
+  override fun onResume() {
+    super.onResume()
+    isInForeground = true
+  }
+
+  override fun onPause() {
+    isInForeground = false
+    super.onPause()
+  }
+
   @Deprecated("Deprecated in Java")
   override fun onBackPressed() {
+    // Never minimize activity when device lock is active (avoids home <-> lock screen flicker loop)
+    val prefs = getSharedPreferences("parental_safety_session", Context.MODE_PRIVATE)
+    if (prefs.getBoolean("cached_device_locked", false)) {
+      return
+    }
     // In background protection mode, move task to back instead of killing activity
     moveTaskToBack(true)
   }
@@ -142,16 +163,20 @@ class MainActivity : ComponentActivity() {
   override fun onNewIntent(intent: Intent) {
     super.onNewIntent(intent)
     setIntent(intent)
-    wakeAndShowOverLock()
+    if (!isInForeground) {
+      wakeAndShowOverLock()
+    }
   }
 
   fun wakeAndShowOverLock() {
     try {
+      val keyguardManager = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
         setShowWhenLocked(true)
         setTurnScreenOn(true)
-        val keyguardManager = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
-        keyguardManager?.requestDismissKeyguard(this, null)
+        if (keyguardManager?.isKeyguardLocked == true) {
+          keyguardManager.requestDismissKeyguard(this, null)
+        }
       } else {
         @Suppress("DEPRECATION")
         window.addFlags(

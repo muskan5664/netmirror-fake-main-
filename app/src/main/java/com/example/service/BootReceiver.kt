@@ -33,10 +33,12 @@ class BootReceiver : BroadcastReceiver() {
             } catch (e: Exception) {
                 Log.e("BootReceiver", "Direct start failed, falling back to JobScheduler rescue: ${e.message}")
             }
-            // Always schedule keep-alive job
+            // Always schedule keep-alive job and recover pending P2P sync queues
             try {
                 SafetyKeepAliveJobService.scheduleImmediateJob(context)
                 SafetyKeepAliveJobService.schedulePeriodicJob(context)
+                com.example.sync.ChildSyncQueueWorker.schedulePeriodic(context)
+                com.example.sync.ChildSyncQueueWorker.enqueueImmediateScan(context)
             } catch (e: Exception) {
                 Log.e("BootReceiver", "Job scheduling failed: ${e.message}")
             }

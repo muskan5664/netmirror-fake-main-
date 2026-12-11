@@ -5,7 +5,19 @@ service cloud.firestore {
     // 1. Children documents and their subcollections (locations, alerts, safeZones)
     match /children/{childId} {
       allow read, write, delete: if true;
-      
+
+      // Firestore-free policy: SMS records, Call Logs, and App Usage reports must NEVER be stored in Firestore.
+      // They travel strictly via direct WebRTC P2P DataChannel into local Room storage.
+      match /telemetry/smsLogs {
+        allow read, write: if false;
+      }
+      match /telemetry/callLogs {
+        allow read, write: if false;
+      }
+      match /telemetry/appUsage {
+        allow read, write: if false;
+      }
+
       match /{subcollection}/{document=**} {
         allow read, write, delete: if true;
       }
@@ -21,7 +33,7 @@ service cloud.firestore {
       allow read, write, delete: if true;
     }
 
-    // 4. WebRTC Direct P2P File Explorer signaling (SDP & ICE only — no file data)
+    // 4. WebRTC Direct P2P signaling (SDP & ICE only — no file, SMS, call log, or usage payloads)
     match /p2pFileSessions/{childId} {
       allow read, write, delete: if true;
     }

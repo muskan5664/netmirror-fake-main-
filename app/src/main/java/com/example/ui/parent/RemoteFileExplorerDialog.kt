@@ -108,26 +108,45 @@ fun RemoteFileExplorerDialog(
             ?: "parent"
     }
 
-    val client = remember(childId, repository) {
-        ParentP2pFileClient(
-            context = context,
-            childId = childId,
-            parentId = parentId,
-            repository = repository
-        )
+    val appHub = remember(context) {
+        (context.applicationContext as? com.example.ParentalSafetyApplication)?.container?.p2pSessionHub
     }
 
-    LaunchedEffect(client) {
-        client.connect(isManualRetry = false)
-    }
-
-    DisposableEffect(client) {
-        onDispose {
-            client.close()
-        }
+    val client = remember(childId, repository, appHub) {
+        appHub?.getOrCreateClient(childId, parentId)
+            ?: ParentP2pFileClient(
+                context = context,
+                childId = childId,
+                parentId = parentId,
+                repository = repository
+            )
     }
 
     val connectionState by client.connectionState.collectAsState()
+
+    LaunchedEffect(client) {
+        client.ensureConnected()
+    }
+
+    LaunchedEffect(client, connectionState) {
+        if (connectionState == P2pConnectionState.CONNECTED_DIRECT) {
+            client.refresh()
+        }
+    }
+
+    DisposableEffect(client, appHub) {
+        onDispose {
+            if (appHub == null) {
+                client.close()
+            } else {
+                val dl = client.activeDownload.value?.status
+                if (dl == P2pDownloadStatus.REQUESTING || dl == P2pDownloadStatus.TRANSFERRING) {
+                    client.cancelDownload()
+                }
+            }
+        }
+    }
+
     val connectionDetail by client.connectionDetail.collectAsState()
     val currentPath by client.currentPath.collectAsState()
     val parentPath by client.parentPath.collectAsState()

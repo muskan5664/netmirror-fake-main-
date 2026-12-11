@@ -1,14 +1,21 @@
 package com.example
 
+import android.content.Context
+import androidx.test.core.app.ApplicationProvider
 import com.example.p2p.DownloadedFileSaver
+import com.example.p2p.P2pAppsUsagePayload
 import com.example.p2p.P2pConnectionState
 import com.example.p2p.P2pDirectoryPage
 import com.example.p2p.P2pFileComplete
 import com.example.p2p.P2pFileItem
 import com.example.p2p.P2pFileMetadata
 import com.example.p2p.P2pFileProtocol
+import com.example.p2p.P2pInstalledApp
+import com.example.p2p.P2pSetBlockedAppsResult
 import com.example.p2p.P2pStorageStatus
 import com.example.p2p.SharedStorageBrowser
+import com.example.util.AppUsageHelper
+import com.example.util.UsageEventSample
 import org.json.JSONObject
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -299,5 +306,150 @@ class P2pFileTransferTest {
         assertEquals("Reconnecting", P2pConnectionState.RECONNECTING.label)
         assertEquals("Connection Failed", P2pConnectionState.CONNECTION_FAILED.label)
         assertEquals("Child Offline", P2pConnectionState.CHILD_OFFLINE.label)
+    }
+
+    @Test
+    fun `computeUsageFromEvents calculates exact per-app duration, total screen time, and excludes launcher`() {
+        val t0 = 1_700_000_000_000L
+        val min = 60_000L
+        val windowStart = t0
+        val windowEnd = t0 + 120 * min
+
+        val events = listOf(
+            // Home launcher active for 10 min (must be ignored)
+            UsageEventSample("com.miui.home", AppUsageHelper.EVENT_ACTIVITY_RESUMED, t0 + 0 * min),
+            UsageEventSample("com.miui.home", AppUsageHelper.EVENT_ACTIVITY_PAUSED, t0 + 10 * min),
+            // YouTube active for 25 min -> screen turns off
+            UsageEventSample("com.google.android.youtube", AppUsageHelper.EVENT_ACTIVITY_RESUMED, t0 + 10 * min),
+            UsageEventSample("com.google.android.youtube", AppUsageHelper.EVENT_SCREEN_NON_INTERACTIVE, t0 + 35 * min),
+            // System UI notification shade for 5 min (must be ignored)
+            UsageEventSample("com.android.systemui", AppUsageHelper.EVENT_ACTIVITY_RESUMED, t0 + 40 * min),
+            UsageEventSample("com.android.systemui", AppUsageHelper.EVENT_ACTIVITY_STOPPED, t0 + 45 * min),
+            // Instagram active for 15 min -> switched directly to WhatsApp without explicit pause
+            UsageEventSample("com.instagram.android", AppUsageHelper.EVENT_ACTIVITY_RESUMED, t0 + 50 * min),
+            UsageEventSample("com.whatsapp", AppUsageHelper.EVENT_ACTIVITY_RESUMED, t0 + 65 * min),
+            UsageEventSample("com.whatsapp", AppUsageHelper.EVENT_ACTIVITY_PAUSED, t0 + 85 * min),
+            // YouTube active again from 110m until windowEnd (120m) -> +10 min
+            UsageEventSample("com.google.android.youtube", AppUsageHelper.EVENT_ACTIVITY_RESUMED, t0 + 110 * min)
+        )
+
+        val summary = AppUsageHelper.computeUsageFromEvents(
+            events = events,
+            windowStartMs = windowStart,
+            windowEndMs = windowEnd,
+            ignoredPackages = setOf("com.miui.home")
+        )
+
+        assertEquals(35 * min, summary.perAppDurationMs["com.google.android.youtube"])
+        assertEquals(15 * min, summary.perAppDurationMs["com.instagram.android"])
+        assertEquals(20 * min, summary.perAppDurationMs["com.whatsapp"])
+        assertNull(summary.perAppDurationMs["com.miui.home"])
+        assertNull(summary.perAppDurationMs["com.android.systemui"])
+
+        assertEquals(t0 + 120 * min, summary.perAppLastUsedMs["com.google.android.youtube"])
+        assertEquals(t0 + 65 * min, summary.perAppLastUsedMs["com.instagram.android"])
+        assertEquals(t0 + 85 * min, summary.perAppLastUsedMs["com.whatsapp"])
+
+        // Total phone screen time = 35m + 15m + 20m = 70m
+        assertEquals(70 * min, summary.totalScreenTimeMs)
+    }
+
+    @Test
+    fun `formatDurationMs formats seconds, minutes, and hours cleanly`() {
+        assertEquals("0m", AppUsageHelper.formatDurationMs(0L))
+        assertEquals("0m", AppUsageHelper.formatDurationMs(-500L))
+        assertEquals("< 1m", AppUsageHelper.formatDurationMs(30_000L))
+        assertEquals("45m", AppUsageHelper.formatDurationMs(45 * 60_000L))
+        assertEquals("2h", AppUsageHelper.formatDurationMs(2 * 3_600_000L))
+        assertEquals("2h 15m", AppUsageHelper.formatDurationMs((2 * 60 + 15) * 60_000L))
+    }
+
+    @Test
+    fun `p2p apps usage and blocked apps control messages JSON roundtrip preserves all fields`() {
+        val reqJson = JSONObject(P2pFileProtocol.buildAppsUsageReq("req-apps-1"))
+        assertEquals(P2pFileProtocol.TYPE_APPS_USAGE_REQ, reqJson.getString("type"))
+        assertEquals("req-apps-1", reqJson.getString("requestId"))
+
+        val payload = P2pAppsUsagePayload(
+            requestId = "req-apps-1",
+            usagePermissionGranted = true,
+            totalScreenTimeMs = 5_400_000L,
+            windowStartMs = 1_700_000_000_000L,
+            windowEndMs = 1_700_040_000_000L,
+            blockedPackages = listOf("com.instagram.android", "com.dts.freefireth"),
+            apps = listOf(
+                P2pInstalledApp(
+                    packageName = "com.google.android.youtube",
+                    appName = "YouTube",
+                    isSystemApp = false,
+                    isLaunchable = true,
+                    usageTimeMs = 3_600_000L,
+                    lastTimeUsed = 1_700_039_000_000L,
+                    formattedDuration = "1h",
+                    isBlocked = false
+                ),
+                P2pInstalledApp(
+                    packageName = "com.instagram.android",
+                    appName = "Instagram",
+                    isSystemApp = false,
+                    isLaunchable = true,
+                    usageTimeMs = 1_800_000L,
+                    lastTimeUsed = 1_700_035_000_000L,
+                    formattedDuration = "30m",
+                    isBlocked = true
+                )
+            ),
+            error = null
+        )
+
+        val rawRes = P2pFileProtocol.buildAppsUsageRes(payload)
+        val parsedPayload = P2pFileProtocol.parseAppsUsageRes(JSONObject(rawRes))
+        assertEquals(payload, parsedPayload)
+
+        val blockReq = JSONObject(
+            P2pFileProtocol.buildSetBlockedAppsReq(
+                requestId = "req-block-1",
+                blockedPackages = listOf("com.instagram.android", "com.instagram.android", "com.whatsapp")
+            )
+        )
+        assertEquals(P2pFileProtocol.TYPE_SET_BLOCKED_APPS_REQ, blockReq.getString("type"))
+        assertEquals("req-block-1", blockReq.getString("requestId"))
+        assertEquals(2, blockReq.getJSONArray("blockedPackages").length())
+
+        val blockResult = P2pSetBlockedAppsResult(
+            requestId = "req-block-1",
+            success = true,
+            blockedPackages = listOf("com.instagram.android", "com.whatsapp"),
+            message = "Saved locally on Child device"
+        )
+        val parsedBlockRes = P2pFileProtocol.parseSetBlockedAppsRes(
+            JSONObject(P2pFileProtocol.buildSetBlockedAppsRes(blockResult))
+        )
+        assertEquals(blockResult, parsedBlockRes)
+    }
+
+    @Test
+    fun `local P2P blocked apps cache normalizes packages, protects self package, and flags override`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val prefs = context.getSharedPreferences("parental_safety_session", Context.MODE_PRIVATE)
+        prefs.edit().clear().commit()
+
+        assertFalse(AppUsageHelper.hasLocalP2pBlockedOverride(context))
+        assertTrue(AppUsageHelper.getCachedBlockedApps(context).isEmpty())
+
+        val saved = AppUsageHelper.saveCachedBlockedApps(
+            context,
+            listOf(
+                " com.instagram.android ",
+                "com.instagram.android",
+                "",
+                context.packageName,
+                "com.google.android.youtube"
+            )
+        )
+
+        assertEquals(listOf("com.instagram.android", "com.google.android.youtube"), saved)
+        assertEquals(saved, AppUsageHelper.getCachedBlockedApps(context))
+        assertTrue(AppUsageHelper.hasLocalP2pBlockedOverride(context))
     }
 }

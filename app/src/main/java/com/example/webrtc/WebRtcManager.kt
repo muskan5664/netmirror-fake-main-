@@ -1234,6 +1234,9 @@ class WebRtcManager(private val context: Context) {
         channel.registerObserver(listener)
     }
 
+    private val dataChannelLock = Any()
+
+    @Volatile
     var dataChannel: DataChannel? = null
 
     /**
@@ -1505,35 +1508,56 @@ class WebRtcManager(private val context: Context) {
         }
     }
 
-    fun sendData(data: ByteArray): Boolean {
+    fun sendData(data: ByteArray): Boolean = synchronized(dataChannelLock) {
         val dc = dataChannel ?: return false
-        if (dc.state() != DataChannel.State.OPEN) return false
-        val buffer = java.nio.ByteBuffer.wrap(data)
-        return dc.send(DataChannel.Buffer(buffer, false))
-    }
-
-    fun sendText(text: String): Boolean {
-        val dc = dataChannel ?: return false
-        if (dc.state() != DataChannel.State.OPEN) return false
-        val bytes = text.toByteArray(Charsets.UTF_8)
-        return dc.send(DataChannel.Buffer(java.nio.ByteBuffer.wrap(bytes), false))
-    }
-
-    fun sendBinary(bytes: ByteArray): Boolean {
-        val dc = dataChannel ?: return false
-        if (dc.state() != DataChannel.State.OPEN) return false
-        return dc.send(DataChannel.Buffer(java.nio.ByteBuffer.wrap(bytes), true))
-    }
-
-    fun getBufferedAmount(): Long {
         return try {
-            dataChannel?.bufferedAmount() ?: 0L
+            if (dc.state() != DataChannel.State.OPEN) return false
+            val buffer = java.nio.ByteBuffer.wrap(data)
+            dc.send(DataChannel.Buffer(buffer, false))
+        } catch (e: Exception) {
+            Log.w(TAG, "sendData failed safely: ${e.message}")
+            false
+        }
+    }
+
+    fun sendText(text: String): Boolean = synchronized(dataChannelLock) {
+        val dc = dataChannel ?: return false
+        return try {
+            if (dc.state() != DataChannel.State.OPEN) return false
+            val bytes = text.toByteArray(Charsets.UTF_8)
+            if (bytes.size > 240 * 1024) {
+                Log.w(TAG, "Rejected oversized DataChannel text frame (${bytes.size} bytes)")
+                return false
+            }
+            dc.send(DataChannel.Buffer(java.nio.ByteBuffer.wrap(bytes), false))
+        } catch (e: Exception) {
+            Log.w(TAG, "sendText failed safely: ${e.message}")
+            false
+        }
+    }
+
+    fun sendBinary(bytes: ByteArray): Boolean = synchronized(dataChannelLock) {
+        val dc = dataChannel ?: return false
+        return try {
+            if (dc.state() != DataChannel.State.OPEN) return false
+            dc.send(DataChannel.Buffer(java.nio.ByteBuffer.wrap(bytes), true))
+        } catch (e: Exception) {
+            Log.w(TAG, "sendBinary failed safely: ${e.message}")
+            false
+        }
+    }
+
+    fun getBufferedAmount(): Long = synchronized(dataChannelLock) {
+        return try {
+            val dc = dataChannel ?: return 0L
+            if (dc.state() != DataChannel.State.OPEN) return 0L
+            dc.bufferedAmount()
         } catch (_: Exception) {
             0L
         }
     }
 
-    fun isDataChannelOpen(): Boolean {
+    fun isDataChannelOpen(): Boolean = synchronized(dataChannelLock) {
         return try {
             dataChannel?.state() == DataChannel.State.OPEN
         } catch (_: Exception) {
@@ -1551,8 +1575,11 @@ class WebRtcManager(private val context: Context) {
         }
         resetRemoteIceState()
 
-        val dc = dataChannel
-        dataChannel = null
+        val dc = synchronized(dataChannelLock) {
+            val current = dataChannel
+            dataChannel = null
+            current
+        }
 
         val pc = peerConnection
         peerConnection = null

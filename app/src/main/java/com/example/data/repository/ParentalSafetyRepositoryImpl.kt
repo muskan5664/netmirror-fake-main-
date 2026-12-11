@@ -46,7 +46,9 @@ import java.util.concurrent.TimeUnit
 class ParentalSafetyRepositoryImpl(
     private val context: Context,
     private val firestore: FirebaseFirestore,
-    private val storage: FirebaseStorage
+    private val storage: FirebaseStorage,
+    private val localSyncRepository: com.example.sync.local.LocalSyncRepository =
+        com.example.sync.local.LocalSyncRepository(context.applicationContext)
 ) : ParentalSafetyRepository {
 
     private val localPrefs: SharedPreferences by lazy {
@@ -168,6 +170,14 @@ class ParentalSafetyRepositoryImpl(
         localPrefs.edit()
             .putString("child_${child.id}", childToJson(child))
             .apply()
+        val activeChildId = context.getSharedPreferences("parental_safety_session", Context.MODE_PRIVATE)
+            .getString("unique_child_id", "") ?: ""
+        if (activeChildId.isNotEmpty() && child.id == activeChildId) {
+            val pairedParents = (child.parentIds + child.parentId)
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+            com.example.sync.BackgroundSyncPreferences.saveAuthorizedParentIds(context, pairedParents)
+        }
     }
 
     private fun getLocalChild(childId: String): Child? {
@@ -537,6 +547,10 @@ class ParentalSafetyRepositoryImpl(
     override suspend fun removeChild(childId: String) {
         removeLocalChild(childId)
         try {
+            localSyncRepository.deleteParentDeviceStatus(childId)
+            localSyncRepository.deleteParentNotifications(childId)
+        } catch (_: Exception) {}
+        try {
             firestore.collection("liveStreams").document(childId).delete()
         } catch (e: Exception) {
             // Ignore
@@ -548,8 +562,7 @@ class ParentalSafetyRepositoryImpl(
             try {
                 val updates = mapOf(
                     "parentId" to "",
-                    "parentIds" to emptyList<String>(),
-                    "isOnline" to false
+                    "parentIds" to emptyList<String>()
                 )
                 firestore.collection("children").document(childId).update(updates).await()
             } catch (e2: Exception) {
@@ -799,32 +812,39 @@ class ParentalSafetyRepositoryImpl(
             }
 
             val defaultDeviceName = android.os.Build.MODEL?.takeIf { it.isNotBlank() } ?: "Child Device"
+            val effectiveName = existing?.name?.ifBlank { defaultDeviceName } ?: defaultDeviceName
+            val effectiveParentId = currentParents.firstOrNull() ?: cleanParentId
             val child = existing?.copy(
                 id = childId,
-                name = existing.name.ifBlank { defaultDeviceName },
-                parentId = currentParents.firstOrNull() ?: cleanParentId,
-                parentIds = currentParents,
-                isOnline = true,
-                lastSyncTime = System.currentTimeMillis()
+                name = effectiveName,
+                parentId = effectiveParentId,
+                parentIds = currentParents
             ) ?: Child(
                 id = childId,
-                name = defaultDeviceName,
-                parentId = cleanParentId,
-                parentIds = listOf(cleanParentId),
-                isOnline = true,
-                lastSyncTime = System.currentTimeMillis()
+                name = effectiveName,
+                parentId = effectiveParentId,
+                parentIds = listOf(cleanParentId)
             )
 
-            // Require confirmed Cloud Firestore write so Parent Dashboard immediately receives the paired child
+            // Write ONLY pairing identity fields to Firestore — NEVER write battery, charging, online, or last-seen
+            val pairingFields = mapOf(
+                "id" to childId,
+                "name" to effectiveName,
+                "parentId" to effectiveParentId,
+                "parentIds" to currentParents
+            )
             try {
                 withTimeout(12000L) {
-                    docRef.set(child, SetOptions.merge()).await()
+                    docRef.set(pairingFields, SetOptions.merge()).await()
                 }
                 android.util.Log.d("ParentalSafetyRepo", "Child doc $childId paired and synced to Firestore for parent $cleanParentId")
             } catch (e: Exception) {
                 android.util.Log.e("ParentalSafetyRepo", "Firestore child pair sync failed: ${e.message}", e)
                 throw IllegalStateException(describeFirestoreError(e, "connecting to parent"), e)
             }
+
+            // Immediately authorize paired parent(s) locally for authenticated WebRTC P2P heartbeat & telemetry
+            com.example.sync.BackgroundSyncPreferences.saveAuthorizedParentIds(context, currentParents)
 
             // Persist local cache only after cloud confirmation
             saveChildLocally(child)
@@ -852,8 +872,7 @@ class ParentalSafetyRepositoryImpl(
             try {
                 val updates = mapOf(
                     "parentId" to "",
-                    "parentIds" to emptyList<String>(),
-                    "isOnline" to false
+                    "parentIds" to emptyList<String>()
                 )
                 firestore.collection("children").document(childId).update(updates)
             } catch (e2: Exception) {
@@ -888,45 +907,19 @@ class ParentalSafetyRepositoryImpl(
     }
 
     override suspend fun updateChildStatus(childId: String, batteryLevel: Int, isCharging: Boolean) {
-        val now = System.currentTimeMillis()
+        // Strictly Firestore-free: Battery percentage, charging state, online/offline status,
+        // and last-seen travel exclusively over the direct WebRTC P2P DataChannel.
         val existing = getLocalChild(childId)
         if (existing != null) {
-            saveChildLocally(existing.copy(
-                batteryLevel = batteryLevel,
-                isCharging = isCharging,
-                isOnline = true,
-                lastSyncTime = now
-            ))
-        }
-        val updates = mapOf(
-            "id" to childId,
-            "batteryLevel" to batteryLevel,
-            "isCharging" to isCharging,
-            "isOnline" to true,
-            "lastSyncTime" to now
-        )
-        try {
-            withTimeout(8000L) {
-                firestore.collection("children").document(childId)
-                    .set(updates, SetOptions.merge()).await()
-            }
-        } catch (e: Exception) {
-            android.util.Log.w("ParentalSafetyRepo", "updateChildStatus notice: ${e.message}")
+            saveChildLocally(existing.copy(batteryLevel = batteryLevel, isCharging = isCharging))
         }
     }
 
     override suspend fun updateChildOffline(childId: String) {
+        // Strictly Firestore-free: Online/offline presence is determined solely by live WebRTC P2P heartbeat.
         val existing = getLocalChild(childId)
         if (existing != null) {
             saveChildLocally(existing.copy(isOnline = false))
-        }
-        try {
-            withTimeout(6000L) {
-                firestore.collection("children").document(childId)
-                    .set(mapOf("isOnline" to false), SetOptions.merge()).await()
-            }
-        } catch (e: Exception) {
-            android.util.Log.w("ParentalSafetyRepo", "updateChildOffline notice: ${e.message}")
         }
     }
 
@@ -935,18 +928,13 @@ class ParentalSafetyRepositoryImpl(
         val normalizedLoc = location.copy(timestamp = ts)
         val existing = getLocalChild(childId)
         if (existing != null) {
-            saveChildLocally(existing.copy(
-                lastLocation = normalizedLoc,
-                isOnline = true,
-                lastSyncTime = ts
-            ))
+            saveChildLocally(existing.copy(lastLocation = normalizedLoc))
         }
         try {
+            // Only location data is updated; never write online status or last-seen to Firestore.
             val updates = mapOf(
                 "id" to childId,
-                "lastLocation" to normalizedLoc,
-                "isOnline" to true,
-                "lastSyncTime" to ts
+                "lastLocation" to normalizedLoc
             )
             withTimeout(8000L) {
                 firestore.collection("children").document(childId)
@@ -1231,123 +1219,39 @@ class ParentalSafetyRepositoryImpl(
     }
 
     override suspend fun uploadSmsLog(childId: String, smsLog: SmsLog) {
-        // Single-document snapshot mode: individual background SMS writes are disabled to save quota.
-        uploadSmsLogs(childId, listOf(smsLog))
+        // Firestore-free architecture: SMS records must NEVER be uploaded to Firestore.
+        // Records are queued locally in Child Room DB and streamed directly over WebRTC DataChannel.
     }
 
     override suspend fun uploadSmsLogs(childId: String, smsLogs: List<SmsLog>) {
-        if (smsLogs.isEmpty()) return
-        try {
-            val compact = smsLogs
-                .sortedByDescending { it.timestamp }
-                .take(25)
-                .map { it.copy(body = it.body.take(300)) }
-            val snapshot = SmsLogsSnapshot(items = compact, updatedAt = System.currentTimeMillis())
-            withTimeout(10000L) {
-                firestore.collection("children").document(childId)
-                    .collection("telemetry").document("smsLogs")
-                    .set(snapshot).await()
-            }
-            android.util.Log.d("ParentalSafetyRepo", "Uploaded ${compact.size} SMS logs in 1 Firestore write for $childId")
-        } catch (e: Exception) {
-            android.util.Log.e("ParentalSafetyRepo", "uploadSmsLogs error: ${e.message}", e)
-        }
+        // Firestore-free architecture: SMS records must NEVER be uploaded to Firestore.
     }
 
     override suspend fun uploadCallLog(childId: String, callLog: CallLogEntry) {
-        uploadCallLogs(childId, listOf(callLog))
+        // Firestore-free architecture: Call Logs must NEVER be uploaded to Firestore.
+        // Records are queued locally in Child Room DB and streamed directly over WebRTC DataChannel.
     }
 
     override suspend fun uploadCallLogs(childId: String, callLogs: List<CallLogEntry>) {
-        if (callLogs.isEmpty()) return
-        try {
-            val compact = callLogs
-                .sortedByDescending { it.timestamp }
-                .take(25)
-            val snapshot = CallLogsSnapshot(items = compact, updatedAt = System.currentTimeMillis())
-            withTimeout(10000L) {
-                firestore.collection("children").document(childId)
-                    .collection("telemetry").document("callLogs")
-                    .set(snapshot).await()
-            }
-            android.util.Log.d("ParentalSafetyRepo", "Uploaded ${compact.size} call logs in 1 Firestore write for $childId")
-        } catch (e: Exception) {
-            android.util.Log.e("ParentalSafetyRepo", "uploadCallLogs error: ${e.message}", e)
-        }
+        // Firestore-free architecture: Call Logs must NEVER be uploaded to Firestore.
     }
 
-    override fun getSmsLogs(childId: String): Flow<List<SmsLog>> = callbackFlow {
-        if (childId.isEmpty()) {
-            trySend(emptyList())
-            awaitClose {}
-            return@callbackFlow
-        }
-        val listener = firestore.collection("children").document(childId)
-            .collection("telemetry").document("smsLogs")
-            .addSnapshotListener { snapshot, error ->
-                if (error != null || snapshot == null || !snapshot.exists()) {
-                    trySend(emptyList())
-                    return@addSnapshotListener
-                }
-                val items = snapshot.toObject(SmsLogsSnapshot::class.java)?.items ?: emptyList()
-                trySend(items.sortedByDescending { it.timestamp })
-            }
-        awaitClose { listener.remove() }
+    override fun getSmsLogs(childId: String): Flow<List<SmsLog>> {
+        if (childId.isEmpty()) return kotlinx.coroutines.flow.flowOf(emptyList())
+        return localSyncRepository.observeParentSms(childId)
     }
 
-    override fun getCallLogs(childId: String): Flow<List<CallLogEntry>> = callbackFlow {
-        if (childId.isEmpty()) {
-            trySend(emptyList())
-            awaitClose {}
-            return@callbackFlow
-        }
-        val listener = firestore.collection("children").document(childId)
-            .collection("telemetry").document("callLogs")
-            .addSnapshotListener { snapshot, error ->
-                if (error != null || snapshot == null || !snapshot.exists()) {
-                    trySend(emptyList())
-                    return@addSnapshotListener
-                }
-                val items = snapshot.toObject(CallLogsSnapshot::class.java)?.items ?: emptyList()
-                trySend(items.sortedByDescending { it.timestamp })
-            }
-        awaitClose { listener.remove() }
+    override fun getCallLogs(childId: String): Flow<List<CallLogEntry>> {
+        if (childId.isEmpty()) return kotlinx.coroutines.flow.flowOf(emptyList())
+        return localSyncRepository.observeParentCalls(childId)
     }
 
     override suspend fun uploadAppUsage(childId: String, usageList: List<AppUsageData>) {
-        if (usageList.isEmpty()) return
-        try {
-            val compact = usageList
-                .sortedByDescending { it.timeInUseMinutes }
-                .take(20)
-            val snapshot = AppUsageSnapshot(items = compact, updatedAt = System.currentTimeMillis())
-            withTimeout(10000L) {
-                firestore.collection("children").document(childId)
-                    .collection("telemetry").document("appUsage")
-                    .set(snapshot).await()
-            }
-        } catch (e: Exception) {
-            android.util.Log.w("ParentalSafetyRepo", "uploadAppUsage error: ${e.message}")
-        }
+        // Firestore-free architecture: App usage reports are served directly via WebRTC P2P DataChannel.
     }
 
-    override fun getAppUsage(childId: String): Flow<List<AppUsageData>> = callbackFlow {
-        if (childId.isEmpty()) {
-            trySend(emptyList())
-            awaitClose {}
-            return@callbackFlow
-        }
-        val listener = firestore.collection("children").document(childId)
-            .collection("telemetry").document("appUsage")
-            .addSnapshotListener { snapshot, error ->
-                if (error != null || snapshot == null || !snapshot.exists()) {
-                    trySend(emptyList())
-                    return@addSnapshotListener
-                }
-                val items = snapshot.toObject(AppUsageSnapshot::class.java)?.items ?: emptyList()
-                trySend(items.sortedByDescending { it.timeInUseMinutes })
-            }
-        awaitClose { listener.remove() }
+    override fun getAppUsage(childId: String): Flow<List<AppUsageData>> {
+        return kotlinx.coroutines.flow.flowOf(emptyList())
     }
 
     override suspend fun uploadWebHistory(childId: String, history: WebHistory) {
@@ -1529,10 +1433,6 @@ class ParentalSafetyRepositoryImpl(
         if (existing != null) {
             saveChildLocally(
                 existing.copy(
-                    batteryLevel = batteryLevel,
-                    isCharging = isCharging,
-                    isOnline = true,
-                    lastSyncTime = now,
                     permissionStatus = permissionStatus,
                     lastSpeedKmh = speedKmh,
                     activeLocalIp = localIp ?: existing.activeLocalIp,
@@ -1540,12 +1440,10 @@ class ParentalSafetyRepositoryImpl(
                 )
             )
         }
+        // Strictly exclude batteryLevel, isCharging, isOnline, and lastSyncTime from Firestore.
+        // Those travel exclusively over the direct WebRTC P2P DataChannel.
         val updates = mutableMapOf<String, Any>(
             "id" to childId,
-            "batteryLevel" to batteryLevel,
-            "isCharging" to isCharging,
-            "isOnline" to true,
-            "lastSyncTime" to now,
             "permissionStatus" to permissionStatus,
             "lastSpeedKmh" to speedKmh
         )
@@ -1585,45 +1483,20 @@ class ParentalSafetyRepositoryImpl(
     }
 
     override suspend fun uploadNotificationLog(childId: String, log: NotificationLog) {
-        uploadNotificationLogs(childId, listOf(log))
+        // Strictly Firestore-free: queue locally for direct WebRTC P2P delivery to Parent.
+        localSyncRepository.enqueueChildNotifications(listOf(log))
     }
 
     override suspend fun uploadNotificationLogs(childId: String, logs: List<NotificationLog>) {
+        // Strictly Firestore-free: queue locally for direct WebRTC P2P delivery to Parent.
         if (logs.isEmpty()) return
-        try {
-            val compact = logs
-                .sortedByDescending { it.timestamp }
-                .take(25)
-                .map { it.copy(title = it.title.take(120), text = it.text.take(240)) }
-            val snapshot = NotificationLogsSnapshot(items = compact, updatedAt = System.currentTimeMillis())
-            withTimeout(10000L) {
-                firestore.collection("children").document(childId)
-                    .collection("telemetry").document("notificationLogs")
-                    .set(snapshot).await()
-            }
-            android.util.Log.d("ParentalSafetyRepo", "Uploaded ${compact.size} notifications in 1 Firestore write for $childId")
-        } catch (e: Exception) {
-            android.util.Log.w("ParentalSafetyRepo", "uploadNotificationLogs error: ${e.message}")
-        }
+        localSyncRepository.enqueueChildNotifications(logs)
     }
 
-    override fun getNotificationLogs(childId: String): Flow<List<NotificationLog>> = callbackFlow {
-        if (childId.isEmpty()) {
-            trySend(emptyList())
-            awaitClose {}
-            return@callbackFlow
-        }
-        val listener = firestore.collection("children").document(childId)
-            .collection("telemetry").document("notificationLogs")
-            .addSnapshotListener { snapshot, error ->
-                if (error != null || snapshot == null || !snapshot.exists()) {
-                    trySend(emptyList())
-                    return@addSnapshotListener
-                }
-                val items = snapshot.toObject(NotificationLogsSnapshot::class.java)?.items ?: emptyList()
-                trySend(items.sortedByDescending { it.timestamp })
-            }
-        awaitClose { listener.remove() }
+    override fun getNotificationLogs(childId: String): Flow<List<NotificationLog>> {
+        // Strictly Firestore-free: read directly from Parent's local encrypted Room history.
+        if (childId.isEmpty()) return kotlinx.coroutines.flow.flowOf(emptyList())
+        return localSyncRepository.observeParentNotifications(childId)
     }
 
     override suspend fun requestRemoteFileSync(childId: String) {

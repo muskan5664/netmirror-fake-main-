@@ -33,6 +33,7 @@ import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.Chat
 import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.Lock
@@ -50,6 +51,7 @@ import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.PhoneAndroid
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.ScreenShare
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -70,12 +72,21 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavController
 import com.example.data.model.Child
 import com.example.data.repository.ParentalSafetyRepository
 import com.example.di.AppContainer
+import com.example.p2p.P2pConnectionState
+import com.example.p2p.ParentP2pFileClient
+import com.example.sync.local.ParentDeviceStatusEntity
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.map
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -111,11 +122,11 @@ fun ParentDashboardScreen(
     var childToRename by remember { mutableStateOf<Child?>(null) }
     var childForSafeZone by remember { mutableStateOf<Child?>(null) }
     var childForNotificationSettings by remember { mutableStateOf<Child?>(null) }
-    var childForSmsAndCalls by remember { mutableStateOf<Child?>(null) }
-    var smsDialogInitialTab by remember { mutableIntStateOf(1) }
+    var activeActivityDialog by remember { mutableStateOf<Pair<Child, ParentActivitySection>?>(null) }
     var childForAppBlocker by remember { mutableStateOf<Child?>(null) }
     var childForAppLock by remember { mutableStateOf<Child?>(null) }
     var childForRemoteFiles by remember { mutableStateOf<Child?>(null) }
+    var childForRemoteControl by remember { mutableStateOf<Child?>(null) }
     var childForDowntime by remember { mutableStateOf<Child?>(null) }
     var childForSocialDetection by remember { mutableStateOf<Child?>(null) }
     var childForWebsiteRestrictions by remember { mutableStateOf<Child?>(null) }
@@ -124,13 +135,68 @@ fun ParentDashboardScreen(
     var showResetDialog by remember { mutableStateOf(false) }
     var showIconPickerDialog by remember { mutableStateOf(false) }
 
-    // Live clock ticker to update relative online/offline timestamps every 30 seconds
+    // Live clock ticker to update relative last-seen timestamps every 15 seconds
     var currentTime by remember { mutableStateOf(System.currentTimeMillis()) }
     LaunchedEffect(Unit) {
         while (true) {
-            kotlinx.coroutines.delay(30_000L)
+            kotlinx.coroutines.delay(15_000L)
             currentTime = System.currentTimeMillis()
         }
+    }
+
+    // Shared reusable WebRTC P2P presence & battery hub (zero Firestore battery/online/heartbeat)
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val parentId = remember(appContainer) { appContainer.getOrCreateParentId() }
+    var isDashboardForeground by remember { mutableStateOf(true) }
+    val hubVersion by appContainer.p2pSessionHub.hubVersion.collectAsState()
+
+    val savedDeviceStatuses by remember(appContainer) {
+        appContainer.localSyncRepository.observeAllParentDeviceStatuses()
+    }.collectAsStateWithLifecycle(initialValue = emptyMap())
+
+    DisposableEffect(lifecycleOwner, appContainer) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_START -> {
+                    isDashboardForeground = true
+                }
+                Lifecycle.Event.ON_STOP -> {
+                    isDashboardForeground = false
+                    appContainer.p2pSessionHub.pauseIdleSessions()
+                }
+                else -> {}
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            appContainer.p2pSessionHub.pauseIdleSessions()
+        }
+    }
+
+    val childIdsKey = remember(children) { children.map { it.id } }
+    LaunchedEffect(childIdsKey, parentId, isDashboardForeground) {
+        if (isDashboardForeground && childIdsKey.isNotEmpty()) {
+            appContainer.p2pSessionHub.syncDashboardChildren(childIdsKey, parentId)
+        } else if (childIdsKey.isEmpty()) {
+            appContainer.p2pSessionHub.disconnectAll()
+        }
+    }
+
+    // Count strictly authenticated P2P online children (never Firestore flags or stale timestamps)
+    val onlineChildIds by produceState(initialValue = emptySet<String>(), childIdsKey, hubVersion) {
+        val clientFlows = childIdsKey.mapNotNull { id ->
+            appContainer.p2pSessionHub.getExistingClient(id)?.let { client ->
+                client.isChildOnline.map { online -> id to online }
+            }
+        }
+        if (clientFlows.isEmpty()) {
+            value = emptySet()
+            return@produceState
+        }
+        combine(clientFlows) { entries ->
+            entries.filter { it.second }.map { it.first }.toSet()
+        }.collect { value = it }
     }
 
     LaunchedEffect(userMessage) {
@@ -489,7 +555,7 @@ fun ParentDashboardScreen(
                     item {
                         DashboardOverviewCard(
                             childrenCount = children.size,
-                            onlineCount = children.count { it.isOnline || (it.lastSyncTime > System.currentTimeMillis() - 180_000L) },
+                            onlineCount = onlineChildIds.size,
                             onAddDeviceClick = {
                                 if (!isGeneratingCode) {
                                     viewModel.generatePairingCode()
@@ -499,10 +565,18 @@ fun ParentDashboardScreen(
                     }
 
                     items(children, key = { it.id }) { child ->
+                        val sharedClient = remember(child.id, hubVersion) {
+                            appContainer.p2pSessionHub.getExistingClient(child.id)
+                        }
                         ChildCard(
                             child = child,
                             currentTime = currentTime,
                             repository = appContainer.repository,
+                            savedDeviceStatus = savedDeviceStatuses[child.id],
+                            p2pClient = sharedClient,
+                            onP2pReconnectClick = {
+                                appContainer.p2pSessionHub.reconnectChild(child.id, parentId)
+                            },
                             onClick = {
                                 selectedChildIdForLiveMap = child.id
                             },
@@ -537,8 +611,14 @@ fun ParentDashboardScreen(
                                 childForPermissions = child
                             },
                             onOpenActivityTab = { tabIndex ->
-                                smsDialogInitialTab = tabIndex
-                                childForSmsAndCalls = child
+                                val section = when (tabIndex) {
+                                    0 -> ParentActivitySection.SMS
+                                    1 -> ParentActivitySection.CALLS
+                                    2 -> ParentActivitySection.APP_USAGE
+                                    3 -> ParentActivitySection.NOTIFICATIONS
+                                    else -> ParentActivitySection.WEB_HISTORY
+                                }
+                                activeActivityDialog = child to section
                             },
                             onRenameClick = {
                                 childToRename = child
@@ -547,8 +627,9 @@ fun ParentDashboardScreen(
                                 childToRemove = child
                             },
                             onSyncRequestClick = {
+                                appContainer.p2pSessionHub.reconnectChild(child.id, parentId)
                                 viewModel.requestChildSync(child.id)
-                                Toast.makeText(context, "Sync request sent. Waking up child device...", Toast.LENGTH_SHORT).show()
+                                Toast.makeText(context, "Reconnecting P2P & requesting device sync...", Toast.LENGTH_SHORT).show()
                             },
                             onToggleSiren = {
                                 viewModel.toggleSiren(child)
@@ -560,8 +641,7 @@ fun ParentDashboardScreen(
                                 childForNotificationSettings = child
                             },
                             onSmsAndCallsClick = {
-                                smsDialogInitialTab = 1
-                                childForSmsAndCalls = child
+                                activeActivityDialog = child to ParentActivitySection.SMS
                             },
                             onAppBlockerClick = {
                                 childForAppBlocker = child
@@ -571,6 +651,9 @@ fun ParentDashboardScreen(
                             },
                             onRemoteFilesClick = {
                                 childForRemoteFiles = child
+                            },
+                            onRemoteControlClick = {
+                                childForRemoteControl = child
                             }
                         )
                     }
@@ -629,13 +712,35 @@ fun ParentDashboardScreen(
                 )
             }
 
-            if (childForSmsAndCalls != null) {
-                SmsAndCallLogsDialog(
-                    childId = childForSmsAndCalls!!.id,
-                    repository = appContainer.repository,
-                    initialTab = smsDialogInitialTab,
-                    onDismiss = { childForSmsAndCalls = null }
-                )
+            activeActivityDialog?.let { (targetChild, section) ->
+                val dismiss = { activeActivityDialog = null }
+                when (section) {
+                    ParentActivitySection.SMS -> SmsHistoryDialog(
+                        childId = targetChild.id,
+                        repository = appContainer.repository,
+                        onDismiss = dismiss
+                    )
+                    ParentActivitySection.CALLS -> CallHistoryDialog(
+                        childId = targetChild.id,
+                        repository = appContainer.repository,
+                        onDismiss = dismiss
+                    )
+                    ParentActivitySection.APP_USAGE -> AppUsageDialog(
+                        childId = targetChild.id,
+                        repository = appContainer.repository,
+                        onDismiss = dismiss
+                    )
+                    ParentActivitySection.NOTIFICATIONS -> NotificationsHistoryDialog(
+                        childId = targetChild.id,
+                        repository = appContainer.repository,
+                        onDismiss = dismiss
+                    )
+                    ParentActivitySection.WEB_HISTORY -> WebHistoryDialog(
+                        childId = targetChild.id,
+                        repository = appContainer.repository,
+                        onDismiss = dismiss
+                    )
+                }
             }
 
             if (childForAppBlocker != null) {
@@ -659,6 +764,14 @@ fun ParentDashboardScreen(
                     childId = childForRemoteFiles!!.id,
                     repository = appContainer.repository,
                     onDismiss = { childForRemoteFiles = null }
+                )
+            }
+
+            if (childForRemoteControl != null) {
+                val target = children.find { it.id == childForRemoteControl!!.id } ?: childForRemoteControl!!
+                RemoteDeviceControlDialog(
+                    child = target,
+                    onDismiss = { childForRemoteControl = null }
                 )
             }
 
@@ -691,8 +804,8 @@ fun ParentDashboardScreen(
                     onDismiss = { childForWebsiteRestrictions = null },
                     onSaveWebsites = { sites -> viewModel.updateBlockedWebsites(target.id, sites) },
                     onOpenBrowsingHistory = {
-                        smsDialogInitialTab = 4
-                        childForSmsAndCalls = target
+                        childForWebsiteRestrictions = null
+                        activeActivityDialog = target to ParentActivitySection.WEB_HISTORY
                     }
                 )
             }
@@ -851,6 +964,9 @@ fun ChildCard(
     child: Child,
     currentTime: Long,
     repository: ParentalSafetyRepository,
+    savedDeviceStatus: ParentDeviceStatusEntity? = null,
+    p2pClient: ParentP2pFileClient? = null,
+    onP2pReconnectClick: () -> Unit = {},
     onClick: () -> Unit,
     onLiveMapClick: () -> Unit = {},
     onLiveCameraClick: () -> Unit = {},
@@ -872,10 +988,37 @@ fun ChildCard(
     onSmsAndCallsClick: () -> Unit = {},
     onAppBlockerClick: () -> Unit = {},
     onAppLockClick: () -> Unit = {},
-    onRemoteFilesClick: () -> Unit = {}
+    onRemoteFilesClick: () -> Unit = {},
+    onRemoteControlClick: () -> Unit = {}
 ) {
     val context = LocalContext.current
-    val isOnline = child.isOnline || (child.lastSyncTime > currentTime - 180_000L)
+    val fallbackOnlineFlow = remember { MutableStateFlow(false) }
+    val fallbackConnFlow = remember { MutableStateFlow(P2pConnectionState.CHILD_OFFLINE) }
+    val fallbackStatusFlow = remember { MutableStateFlow<com.example.p2p.P2pDeviceStatus?>(null) }
+    val fallbackHeartbeatFlow = remember { MutableStateFlow(0L) }
+    val fallbackNotifListenerFlow = remember { MutableStateFlow<Boolean?>(null) }
+    val fallbackSyncingNotifFlow = remember { MutableStateFlow(false) }
+
+    val isOnline by (p2pClient?.isChildOnline ?: fallbackOnlineFlow).collectAsState()
+    val p2pConnState by (p2pClient?.connectionState ?: fallbackConnFlow).collectAsState()
+    val liveDeviceStatus by (p2pClient?.liveDeviceStatus ?: fallbackStatusFlow).collectAsState()
+    val liveHeartbeatAt by (p2pClient?.lastHeartbeatAt ?: fallbackHeartbeatFlow).collectAsState()
+    val childNotifListenerEnabled by (p2pClient?.childNotifListenerEnabled ?: fallbackNotifListenerFlow).collectAsState()
+    val isSyncingNotifications by (p2pClient?.isSyncingNotifications ?: fallbackSyncingNotifFlow).collectAsState()
+
+    val isConnectingP2p = !isOnline && (
+        p2pConnState == P2pConnectionState.CONNECTING ||
+            p2pConnState == P2pConnectionState.RECONNECTING ||
+            p2pConnState == P2pConnectionState.CONNECTED_DIRECT
+        )
+    val effectiveLastSeenAt = maxOf(liveHeartbeatAt, savedDeviceStatus?.lastSeenAt ?: 0L)
+    val effectiveBatteryLevel = liveDeviceStatus?.batteryLevel?.takeIf { it in 0..100 }
+        ?: savedDeviceStatus?.batteryLevel?.takeIf { it in 0..100 }
+        ?: -1
+    val effectiveIsCharging = liveDeviceStatus?.isCharging ?: savedDeviceStatus?.isCharging ?: false
+    val effectiveChargingState = liveDeviceStatus?.chargingState ?: savedDeviceStatus?.chargingState ?: "UNKNOWN"
+    val effectivePlugType = liveDeviceStatus?.plugType ?: savedDeviceStatus?.plugType ?: "NONE"
+
     val appUsageFlow = remember(child.id) { repository.getAppUsage(child.id) }
     val notifLogsFlow = remember(child.id) { repository.getNotificationLogs(child.id) }
     val appUsage by appUsageFlow.collectAsStateWithLifecycle(initialValue = emptyList())
@@ -951,10 +1094,20 @@ fun ChildCard(
                                 )
                             }
                         }
+                        val presenceSubtitle = when {
+                            isOnline -> "Online • Live P2P"
+                            isConnectingP2p && effectiveLastSeenAt > 0L ->
+                                "Connecting P2P • ${formatLastSeen(effectiveLastSeenAt, currentTime)}"
+                            isConnectingP2p -> "Connecting P2P..."
+                            else -> formatLastSeen(effectiveLastSeenAt, currentTime)
+                        }
                         Text(
-                            text = formatLastSeen(child.lastSyncTime, currentTime),
+                            text = presenceSubtitle,
                             style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            color = if (isOnline) Color(0xFF2E7D32) else MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.testTag("child_last_seen_text")
                         )
                     }
                 }
@@ -963,7 +1116,7 @@ fun ChildCard(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    StatusBadge(isOnline = isOnline)
+                    StatusBadge(isOnline = isOnline, isConnecting = isConnectingP2p)
                     IconButton(
                         onClick = onRemoveClick,
                         modifier = Modifier.size(36.dp)
@@ -980,7 +1133,7 @@ fun ChildCard(
 
             Spacer(modifier = Modifier.height(10.dp))
 
-            // Battery & Live Speed Status Strip
+            // Direct P2P Battery & Live Speed Status Strip (strictly local Room + WebRTC P2P, zero Firestore)
             Surface(
                 shape = RoundedCornerShape(10.dp),
                 color = MaterialTheme.colorScheme.surface.copy(alpha = 0.7f),
@@ -991,44 +1144,85 @@ fun ChildCard(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.weight(1f, fill = false)
+                    ) {
+                        val hasBattery = effectiveBatteryLevel in 0..100
                         val batteryColor = when {
-                            child.batteryLevel <= 20 && !child.isCharging -> MaterialTheme.colorScheme.error
-                            child.batteryLevel <= 50 -> Color(0xFFF57C00)
+                            !hasBattery -> MaterialTheme.colorScheme.onSurfaceVariant
+                            effectiveBatteryLevel <= 20 && !effectiveIsCharging -> MaterialTheme.colorScheme.error
+                            effectiveBatteryLevel <= 50 -> Color(0xFFF57C00)
                             else -> Color(0xFF2E7D32)
                         }
                         Icon(
-                            if (child.isCharging) Icons.Filled.BatteryChargingFull else Icons.Filled.BatteryFull,
-                            contentDescription = null,
+                            if (effectiveIsCharging) Icons.Filled.BatteryChargingFull else Icons.Filled.BatteryFull,
+                            contentDescription = "Child Battery Status",
                             modifier = Modifier.size(18.dp),
                             tint = batteryColor
                         )
                         Spacer(modifier = Modifier.width(6.dp))
+                        val chargingLabel = formatChargingStateLabel(
+                            isCharging = effectiveIsCharging,
+                            chargingState = effectiveChargingState,
+                            plugType = effectivePlugType
+                        )
+                        val batteryText = if (hasBattery) {
+                            val cachedSuffix = if (!isOnline) " (Last known)" else ""
+                            "$effectiveBatteryLevel% • $chargingLabel$cachedSuffix"
+                        } else if (isConnectingP2p) {
+                            "Battery: Checking via P2P..."
+                        } else {
+                            "Battery: -- (Offline)"
+                        }
                         Text(
-                            text = "${child.batteryLevel}% ${if (child.isCharging) "• Charging" else ""}",
+                            text = batteryText,
                             style = MaterialTheme.typography.bodyMedium,
-                            fontWeight = FontWeight.SemiBold
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.testTag("child_battery_status_text")
                         )
                     }
 
-                    if (child.sirenActive) {
-                        Text(
-                            text = "🚨 SIREN ACTIVE",
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = FontWeight.ExtraBold,
-                            color = Color(0xFFD32F2F)
-                        )
-                    } else if (child.lastSpeedKmh > 1f) {
-                        Text(
-                            text = "${child.lastSpeedKmh.toInt()} km/h",
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = FontWeight.Bold,
-                            color = if (child.drivingAlertEnabled && child.lastSpeedKmh > child.drivingSpeedLimitKmh) {
-                                MaterialTheme.colorScheme.error
-                            } else {
-                                MaterialTheme.colorScheme.primary
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        if (child.sirenActive) {
+                            Text(
+                                text = "🚨 SIREN ACTIVE",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.ExtraBold,
+                                color = Color(0xFFD32F2F)
+                            )
+                        } else if (child.lastSpeedKmh > 1f) {
+                            Text(
+                                text = "${child.lastSpeedKmh.toInt()} km/h",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = if (child.drivingAlertEnabled && child.lastSpeedKmh > child.drivingSpeedLimitKmh) {
+                                    MaterialTheme.colorScheme.error
+                                } else {
+                                    MaterialTheme.colorScheme.primary
+                                }
+                            )
+                        }
+                        if (!isOnline && !isConnectingP2p) {
+                            IconButton(
+                                onClick = onP2pReconnectClick,
+                                modifier = Modifier
+                                    .size(32.dp)
+                                    .testTag("child_p2p_reconnect_button")
+                            ) {
+                                Icon(
+                                    Icons.Filled.Refresh,
+                                    contentDescription = "Reconnect P2P Status",
+                                    modifier = Modifier.size(18.dp),
+                                    tint = MaterialTheme.colorScheme.primary
+                                )
                             }
-                        )
+                        }
                     }
                 }
             }
@@ -1156,6 +1350,59 @@ fun ChildCard(
                 }
             }
 
+            Spacer(modifier = Modifier.height(10.dp))
+
+            // Prominent Remote Device Control P2P Card
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { onRemoteControlClick() }
+                    .testTag("remote_device_control_card")
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(38.dp)
+                            .clip(CircleShape)
+                            .background(MaterialTheme.colorScheme.primary),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            Icons.Filled.Tune,
+                            contentDescription = "Remote Device Control",
+                            tint = MaterialTheme.colorScheme.onPrimary,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(12.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Remote Device Control",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer
+                        )
+                        Text(
+                            text = "Flashlight, Volume, DND, Brightness, Lock, Voice Alert & Nav",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Icon(
+                        Icons.Filled.ChevronRight,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary
+                    )
+                }
+            }
+
             // Device Alerts Banner if any child permissions are missing
             if (missingPermissionsCount > 0) {
                 Spacer(modifier = Modifier.height(10.dp))
@@ -1244,6 +1491,13 @@ fun ChildCard(
                     )
                     HorizontalDivider(modifier = Modifier.padding(horizontal = 14.dp), color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
                     DashboardMenuRow(
+                        icon = Icons.Filled.Apps,
+                        title = "App Usage & Screen Time",
+                        subtitle = "Today's phone usage & per-app screen time",
+                        onClick = { onOpenActivityTab(2) }
+                    )
+                    HorizontalDivider(modifier = Modifier.padding(horizontal = 14.dp), color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                    DashboardMenuRow(
                         icon = Icons.Filled.Block,
                         title = "App Management",
                         subtitle = "${child.blockedApps.size} apps blocked",
@@ -1269,13 +1523,118 @@ fun ChildCard(
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column {
+                    val notifSubtitle = when {
+                        childNotifListenerEnabled == false -> "Notification Access is OFF on child phone"
+                        isSyncingNotifications -> "Syncing notifications via WebRTC P2P..."
+                        notifLogs.isNotEmpty() && isOnline -> "Live WebRTC P2P • Auto-updating"
+                        notifLogs.isNotEmpty() -> "Saved locally • Auto-syncs on P2P connect"
+                        isOnline -> "Live WebRTC P2P • Waiting for new alerts"
+                        else -> "Direct WebRTC P2P • Zero Firestore"
+                    }
                     DashboardMenuRow(
                         icon = Icons.Filled.Notifications,
                         title = "Notification Monitoring",
-                        subtitle = "Read synced app notifications",
+                        subtitle = notifSubtitle,
                         badgeCount = notifLogs.size,
                         onClick = { onOpenActivityTab(3) }
                     )
+                    if (notifLogs.isNotEmpty()) {
+                        val recentNotifs = remember(notifLogs) { notifLogs.take(3) }
+                        val notifTimeFormat = remember {
+                            java.text.SimpleDateFormat("hh:mm a", Locale.getDefault())
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 14.dp, end = 14.dp, bottom = 10.dp)
+                                .clickable { onOpenActivityTab(3) }
+                                .testTag("dashboard_recent_notifications_card")
+                        ) {
+                            Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = if (isOnline) "Recent Live Notifications" else "Recent Saved Notifications",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                    Text(
+                                        text = "View all (${notifLogs.size})",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                }
+                                Spacer(modifier = Modifier.height(6.dp))
+                                recentNotifs.forEachIndexed { idx, item ->
+                                    if (idx > 0) {
+                                        HorizontalDivider(
+                                            modifier = Modifier.padding(vertical = 5.dp),
+                                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f)
+                                        )
+                                    }
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = buildString {
+                                                append(formatNotificationAppName(item.packageName))
+                                                if (item.title.isNotBlank()) {
+                                                    append(" • ")
+                                                    append(item.title)
+                                                }
+                                            },
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = MaterialTheme.colorScheme.onSurface,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        Text(
+                                            text = notifTimeFormat.format(java.util.Date(item.timestamp)),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                    if (item.text.isNotBlank()) {
+                                        Text(
+                                            text = item.text,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    } else if (childNotifListenerEnabled == false) {
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.7f),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 14.dp, end = 14.dp, bottom = 10.dp)
+                                .clickable { onOpenActivityTab(3) }
+                                .testTag("dashboard_notif_permission_hint")
+                        ) {
+                            Text(
+                                text = "Enable Notification Access on the child phone to receive live notifications here.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
+                            )
+                        }
+                    }
                     HorizontalDivider(modifier = Modifier.padding(horizontal = 14.dp), color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
                     DashboardMenuRow(
                         icon = Icons.Filled.Visibility,
@@ -1286,9 +1645,16 @@ fun ChildCard(
                     HorizontalDivider(modifier = Modifier.padding(horizontal = 14.dp), color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
                     DashboardMenuRow(
                         icon = Icons.Filled.Chat,
-                        title = "Calls & SMS Monitoring",
-                        subtitle = "View incoming/outgoing calls & messages",
-                        onClick = onSmsAndCallsClick
+                        title = "Messages (SMS)",
+                        subtitle = "Read synced incoming & sent SMS via P2P",
+                        onClick = { onOpenActivityTab(0) }
+                    )
+                    HorizontalDivider(modifier = Modifier.padding(horizontal = 14.dp), color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                    DashboardMenuRow(
+                        icon = Icons.Filled.Call,
+                        title = "Call Logs",
+                        subtitle = "View incoming, outgoing & missed calls via P2P",
+                        onClick = { onOpenActivityTab(1) }
                     )
                     HorizontalDivider(modifier = Modifier.padding(horizontal = 14.dp), color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
                     DashboardMenuRow(
@@ -1964,20 +2330,39 @@ fun SafeZoneDialog(
 
 private fun Double.format(digits: Int) = "%.${digits}f".format(this)
 
-fun formatLastSeen(lastSyncTime: Long, currentTime: Long): String {
-    if (lastSyncTime <= 0L) return "Never synced"
-    val diff = currentTime - lastSyncTime
+fun formatLastSeen(lastSeenAt: Long, currentTime: Long): String {
+    if (lastSeenAt <= 0L) return "Not connected yet"
+    val diff = (currentTime - lastSeenAt).coerceAtLeast(0L)
     return when {
-        diff < 90_000L -> "Active just now"
-        diff < 150_000L -> "Active 2m ago"
-        diff < 3600_000L -> "${diff / 60_000L}m ago"
-        diff < 86400_000L -> "${diff / 3600_000L}h ago"
-        else -> SimpleDateFormat("dd MMM, HH:mm", Locale.getDefault()).format(Date(lastSyncTime))
+        diff < 60_000L -> "Last seen just now"
+        diff < 3_600_000L -> "Last seen ${diff / 60_000L}m ago"
+        diff < 86_400_000L -> "Last seen ${diff / 3_600_000L}h ago"
+        else -> "Last seen ${SimpleDateFormat("dd MMM, HH:mm", Locale.getDefault()).format(Date(lastSeenAt))}"
+    }
+}
+
+fun formatChargingStateLabel(
+    isCharging: Boolean,
+    chargingState: String,
+    plugType: String
+): String {
+    val plugSuffix = when (plugType.uppercase(Locale.US)) {
+        "AC" -> " (AC)"
+        "USB" -> " (USB)"
+        "WIRELESS" -> " (Wireless)"
+        else -> ""
+    }
+    return when (chargingState.uppercase(Locale.US)) {
+        "CHARGING" -> "Charging$plugSuffix"
+        "FULL" -> if (isCharging || plugSuffix.isNotEmpty()) "Full$plugSuffix" else "Full"
+        "NOT_CHARGING" -> "Not Charging"
+        "DISCHARGING" -> "Not Charging"
+        else -> if (isCharging) "Charging$plugSuffix" else "Not Charging"
     }
 }
 
 @Composable
-fun StatusBadge(isOnline: Boolean) {
+fun StatusBadge(isOnline: Boolean, isConnecting: Boolean = false) {
     val infiniteTransition = rememberInfiniteTransition(label = "pulse")
     val alpha by infiniteTransition.animateFloat(
         initialValue = 0.4f,
@@ -1989,9 +2374,31 @@ fun StatusBadge(isOnline: Boolean) {
         label = "pulseAlpha"
     )
 
+    val badgeBg = when {
+        isOnline -> Color(0xFF1B5E20).copy(alpha = 0.15f)
+        isConnecting -> Color(0xFFE65100).copy(alpha = 0.14f)
+        else -> MaterialTheme.colorScheme.surfaceVariant
+    }
+    val dotColor = when {
+        isOnline -> Color(0xFF2E7D32).copy(alpha = alpha)
+        isConnecting -> Color(0xFFE65100).copy(alpha = alpha)
+        else -> Color.Gray
+    }
+    val labelText = when {
+        isOnline -> "Online"
+        isConnecting -> "Connecting"
+        else -> "Offline"
+    }
+    val textColor = when {
+        isOnline -> Color(0xFF2E7D32)
+        isConnecting -> Color(0xFFE65100)
+        else -> Color.Gray
+    }
+
     Surface(
-        color = if (isOnline) Color(0xFF1B5E20).copy(alpha = 0.15f) else MaterialTheme.colorScheme.surfaceVariant,
-        shape = MaterialTheme.shapes.small
+        color = badgeBg,
+        shape = MaterialTheme.shapes.small,
+        modifier = Modifier.testTag("child_online_status_badge")
     ) {
         Row(
             modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
@@ -2001,16 +2408,14 @@ fun StatusBadge(isOnline: Boolean) {
                 modifier = Modifier
                     .size(8.dp)
                     .clip(CircleShape)
-                    .background(
-                        if (isOnline) Color(0xFF2E7D32).copy(alpha = alpha) else Color.Gray
-                    )
+                    .background(dotColor)
             )
             Spacer(modifier = Modifier.width(6.dp))
             Text(
-                text = if (isOnline) "Online" else "Offline",
+                text = labelText,
                 style = MaterialTheme.typography.labelMedium,
                 fontWeight = FontWeight.Bold,
-                color = if (isOnline) Color(0xFF2E7D32) else Color.Gray
+                color = textColor
             )
         }
     }
