@@ -4,7 +4,9 @@ import android.content.Context
 import com.example.data.model.CallLogEntry
 import com.example.data.model.NotificationLog
 import com.example.data.model.SmsLog
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 
 data class DecryptedSmsRecord(
@@ -280,7 +282,7 @@ class LocalSyncRepository(
                     type = e.smsType
                 )
             }
-        }
+        }.flowOn(Dispatchers.IO)
 
     fun observeParentCalls(childId: String): Flow<List<CallLogEntry>> =
         parentDao.observeAllCallsForChild(childId).map { list ->
@@ -294,7 +296,7 @@ class LocalSyncRepository(
                     timestamp = e.timestamp
                 )
             }
-        }
+        }.flowOn(Dispatchers.IO)
 
     suspend fun getParentSmsPage(childId: String, limit: Int, offset: Int): List<SmsLog> =
         parentDao.getSmsPage(childId, limit, offset).map { e ->
@@ -346,7 +348,9 @@ class LocalSyncRepository(
         deviceStatusDao.observeStatus(childId)
 
     fun observeAllParentDeviceStatuses(): Flow<Map<String, ParentDeviceStatusEntity>> =
-        deviceStatusDao.observeAllStatuses().map { list -> list.associateBy { it.childId } }
+        deviceStatusDao.observeAllStatuses()
+            .map { list -> list.associateBy { it.childId } }
+            .flowOn(Dispatchers.IO)
 
     suspend fun getParentDeviceStatus(childId: String): ParentDeviceStatusEntity? =
         deviceStatusDao.getStatus(childId)
@@ -428,10 +432,23 @@ class LocalSyncRepository(
                     timestamp = e.timestamp
                 )
             }
-        }
+        }.flowOn(Dispatchers.IO)
+
+    fun observeRecentParentNotifications(childId: String, limit: Int = 3): Flow<List<NotificationLog>> =
+        parentDao.observeRecentNotificationsForChild(childId, limit).map { list ->
+            list.map { e ->
+                NotificationLog(
+                    id = e.recordId,
+                    packageName = e.packageName,
+                    title = crypto.decrypt(e.titleEnc),
+                    text = crypto.decrypt(e.textEnc),
+                    timestamp = e.timestamp
+                )
+            }
+        }.flowOn(Dispatchers.IO)
 
     fun observeParentNotificationCount(childId: String): Flow<Int> =
-        parentDao.observeNotificationCount(childId)
+        parentDao.observeNotificationCount(childId).flowOn(Dispatchers.IO)
 
     suspend fun deleteParentNotifications(childId: String) {
         if (childId.isBlank()) return

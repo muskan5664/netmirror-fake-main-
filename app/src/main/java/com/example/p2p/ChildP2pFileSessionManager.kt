@@ -66,6 +66,7 @@ class ChildP2pFileSessionManager(
     private val processedParentCandidates = ConcurrentHashMap.newKeySet<String>()
     private val activeTransfers = ConcurrentHashMap<String, Job>()
     private val cancelledTransfers = ConcurrentHashMap.newKeySet<String>()
+    private val replayGuard = P2pReplayGuard()
 
     @Volatile
     private var bufferDrainSignal = CompletableDeferred<Unit>()
@@ -117,9 +118,9 @@ class ChildP2pFileSessionManager(
                     val sid = session.sessionId
                     if (sid.isBlank() || session.offerSdp.isBlank()) return@collect
 
-                    // Reject arbitrary/unpaired signaling sessions before answering
+                    // Fail-closed: reject arbitrary, blank, or unpaired signaling sessions before answering
                     val authorizedParents = com.example.sync.BackgroundSyncPreferences.getAuthorizedParentIds(appContext)
-                    if (authorizedParents.isNotEmpty() && session.parentId.isNotBlank() && session.parentId !in authorizedParents) {
+                    if (!P2pSyncAuthenticator.isSignalingParentAuthorized(authorizedParents, session.parentId)) {
                         Log.w(TAG, "Rejected unauthorized P2P session signaling attempt")
                         repository.updateP2pFileSessionStatus(
                             childId = childId,
@@ -164,6 +165,7 @@ class ChildP2pFileSessionManager(
             activeSessionParentId = parentId
             processedParentCandidates.clear()
             cancelledTransfers.clear()
+            replayGuard.clear()
 
             Log.d(TAG, "Starting WebRTC DataChannel answerer for sessionId=$sessionId")
             val rtc = WebRtcManager(appContext)
@@ -290,13 +292,60 @@ class ChildP2pFileSessionManager(
             }
 
             P2pFileProtocol.TYPE_STORAGE_STATUS_REQ -> {
+                val requestId = json.optString("requestId", "")
+                val requestParentId = json.optString("parentId", "")
+                val requestChildId = json.optString("childId", "")
+                val authProof = json.optString("authProof", "")
+                if (!verifySyncRequestAuth(
+                        sessionId = sessionId,
+                        requestParentId = requestParentId,
+                        requestChildId = requestChildId,
+                        requestId = requestId,
+                        action = P2pFileProtocol.TYPE_STORAGE_STATUS_REQ,
+                        authProof = authProof
+                    )
+                ) {
+                    Log.w(TAG, "Rejected unauthorized STORAGE_STATUS_REQ")
+                    return
+                }
                 val status = storageBrowser.getStorageStatus()
                 rtc.sendText(P2pFileProtocol.buildStorageStatusRes(status))
             }
 
             P2pFileProtocol.TYPE_LIST_DIR_REQ -> {
                 val requestId = json.optString("requestId", "")
+                val requestParentId = json.optString("parentId", "")
+                val requestChildId = json.optString("childId", "")
+                val authProof = json.optString("authProof", "")
                 val path = json.optString("path", "")
+                if (!verifySyncRequestAuth(
+                        sessionId = sessionId,
+                        requestParentId = requestParentId,
+                        requestChildId = requestChildId,
+                        requestId = requestId,
+                        action = P2pFileProtocol.TYPE_LIST_DIR_REQ,
+                        authProof = authProof
+                    )
+                ) {
+                    Log.w(TAG, "Rejected unauthorized LIST_DIR_REQ")
+                    rtc.sendText(
+                        P2pFileProtocol.buildListDirRes(
+                            P2pDirectoryPage(
+                                requestId = requestId,
+                                path = path,
+                                parentPath = null,
+                                rootPath = "",
+                                page = 0,
+                                pageSize = P2pFileProtocol.DEFAULT_PAGE_SIZE,
+                                totalCount = 0,
+                                hasMore = false,
+                                permissionDenied = true,
+                                error = "Unauthorized parent pairing for remote file browsing."
+                            )
+                        )
+                    )
+                    return
+                }
                 val page = json.optInt("page", 0)
                 val pageSize = json.optInt("pageSize", P2pFileProtocol.DEFAULT_PAGE_SIZE)
                 val dirPage = storageBrowser.listDirectory(
@@ -311,10 +360,32 @@ class ChildP2pFileSessionManager(
             P2pFileProtocol.TYPE_FILE_GET_REQ -> {
                 val transferId = P2pFileProtocol.normalizeTransferId(json.optString("transferId", ""))
                 val path = json.optString("path", "")
+                val requestParentId = json.optString("parentId", "")
+                val requestChildId = json.optString("childId", "")
+                val authProof = json.optString("authProof", "")
                 val requestedChunkSize = json.optInt("chunkSize", P2pFileProtocol.DEFAULT_CHUNK_SIZE)
                     .coerceIn(4096, P2pFileProtocol.MAX_CHUNK_SIZE)
 
                 if (transferId.isBlank()) return
+                if (!verifySyncRequestAuth(
+                        sessionId = sessionId,
+                        requestParentId = requestParentId,
+                        requestChildId = requestChildId,
+                        requestId = transferId,
+                        action = "${P2pFileProtocol.TYPE_FILE_GET_REQ}:$path",
+                        authProof = authProof
+                    )
+                ) {
+                    Log.w(TAG, "Rejected unauthorized FILE_GET_REQ")
+                    rtc.sendText(
+                        P2pFileProtocol.buildFileError(
+                            transferId = transferId,
+                            code = "UNAUTHORIZED",
+                            message = "Unauthorized parent pairing for file download."
+                        )
+                    )
+                    return
+                }
                 cancelledTransfers.remove(transferId)
                 activeTransfers.remove(transferId)?.cancel()
 
@@ -335,6 +406,35 @@ class ChildP2pFileSessionManager(
 
             P2pFileProtocol.TYPE_APPS_USAGE_REQ -> {
                 val requestId = json.optString("requestId", "")
+                val requestParentId = json.optString("parentId", "")
+                val requestChildId = json.optString("childId", "")
+                val authProof = json.optString("authProof", "")
+                if (!verifySyncRequestAuth(
+                        sessionId = sessionId,
+                        requestParentId = requestParentId,
+                        requestChildId = requestChildId,
+                        requestId = requestId,
+                        action = P2pFileProtocol.TYPE_APPS_USAGE_REQ,
+                        authProof = authProof
+                    )
+                ) {
+                    Log.w(TAG, "Rejected unauthorized APPS_USAGE_REQ")
+                    rtc.sendText(
+                        P2pFileProtocol.buildAppsUsageRes(
+                            P2pAppsUsagePayload(
+                                requestId = requestId,
+                                usagePermissionGranted = false,
+                                totalScreenTimeMs = 0L,
+                                windowStartMs = 0L,
+                                windowEndMs = System.currentTimeMillis(),
+                                blockedPackages = emptyList(),
+                                apps = emptyList(),
+                                error = "Unauthorized parent pairing for app usage."
+                            )
+                        )
+                    )
+                    return
+                }
                 scope.launch {
                     appsUsageMutex.withLock {
                         if (activeSessionId != sessionId || !rtc.isDataChannelOpen()) return@withLock
@@ -395,6 +495,31 @@ class ChildP2pFileSessionManager(
 
             P2pFileProtocol.TYPE_SET_BLOCKED_APPS_REQ -> {
                 val requestId = json.optString("requestId", "")
+                val requestParentId = json.optString("parentId", "")
+                val requestChildId = json.optString("childId", "")
+                val authProof = json.optString("authProof", "")
+                if (!verifySyncRequestAuth(
+                        sessionId = sessionId,
+                        requestParentId = requestParentId,
+                        requestChildId = requestChildId,
+                        requestId = requestId,
+                        action = P2pFileProtocol.TYPE_SET_BLOCKED_APPS_REQ,
+                        authProof = authProof
+                    )
+                ) {
+                    Log.w(TAG, "Rejected unauthorized SET_BLOCKED_APPS_REQ")
+                    rtc.sendText(
+                        P2pFileProtocol.buildSetBlockedAppsRes(
+                            P2pSetBlockedAppsResult(
+                                requestId = requestId,
+                                success = false,
+                                blockedPackages = emptyList(),
+                                message = "Unauthorized parent pairing for app blocking."
+                            )
+                        )
+                    )
+                    return
+                }
                 val arr = json.optJSONArray("blockedPackages")
                 val requestedList = mutableListOf<String>()
                 if (arr != null) {
@@ -610,7 +735,7 @@ class ChildP2pFileSessionManager(
         val childId = activeChildId
         if (parentId.isBlank() || childId.isBlank() || sessionId.isBlank() || !rtc.isDataChannelOpen()) return
         val authorizedParents = com.example.sync.BackgroundSyncPreferences.getAuthorizedParentIds(appContext)
-        if (authorizedParents.isNotEmpty() && parentId !in authorizedParents) {
+        if (!P2pSyncAuthenticator.isSignalingParentAuthorized(authorizedParents, parentId)) {
             Log.w(TAG, "Blocked DEVICE_STATUS_UPDATE to unauthorized parentId")
             return
         }
@@ -666,7 +791,7 @@ class ChildP2pFileSessionManager(
         authProof: String
     ): Boolean {
         val authorizedParents = com.example.sync.BackgroundSyncPreferences.getAuthorizedParentIds(appContext)
-        return P2pSyncAuthenticator.verifyRequestAuthorization(
+        val authOk = P2pSyncAuthenticator.verifyRequestAuthorization(
             authorizedParentIds = authorizedParents,
             sessionParentId = activeSessionParentId,
             requestParentId = requestParentId,
@@ -677,6 +802,8 @@ class ChildP2pFileSessionManager(
             action = action,
             providedProof = authProof
         )
+        if (!authOk) return false
+        return replayGuard.checkAndRecord("$sessionId|$action|$requestId")
     }
 
     private fun buildCurrentSyncStatus(
@@ -1004,7 +1131,7 @@ class ChildP2pFileSessionManager(
         val parentId = activeSessionParentId
         if (!rtc.isDataChannelOpen() || parentId.isBlank()) return
         val authorizedParents = com.example.sync.BackgroundSyncPreferences.getAuthorizedParentIds(appContext)
-        if (authorizedParents.isNotEmpty() && parentId !in authorizedParents) return
+        if (!P2pSyncAuthenticator.isSignalingParentAuthorized(authorizedParents, parentId)) return
 
         scope.launch {
             notifSyncMutex.withLock {
@@ -1333,6 +1460,7 @@ class ChildP2pFileSessionManager(
         activeSessionParentId = ""
         cancelAllTransfers()
         processedParentCandidates.clear()
+        replayGuard.clear()
         scope.launch {
             try {
                 localSyncRepository.recoverInFlightQueuesAfterDisconnect()

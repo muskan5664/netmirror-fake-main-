@@ -28,12 +28,23 @@ object DownloadedFileSaver {
     private const val SUBFOLDER_NAME = "ParentalSafety"
 
     fun sanitizeFileName(rawName: String): String {
-        val base = rawName
+        val stripped = rawName
             .substringAfterLast('/')
             .substringAfterLast('\\')
+            .trim()
+        if (stripped.isEmpty() || stripped == "." || stripped == "..") {
+            return "downloaded_file_${System.currentTimeMillis()}"
+        }
+        val base = stripped
+            .replace("..", "_")
             .replace(Regex("[<>:\"/\\\\|?*\\x00-\\x1F]"), "_")
             .trim()
-        return base.ifEmpty { "downloaded_file_${System.currentTimeMillis()}" }
+            .trimStart('.')
+        return if (base.isEmpty() || base.all { it == '.' || it == '_' }) {
+            "downloaded_file_${System.currentTimeMillis()}"
+        } else {
+            base.take(180)
+        }
     }
 
     fun saveVerifiedTempFile(
@@ -95,6 +106,11 @@ object DownloadedFileSaver {
         }
 
         val destFile = resolveUniqueFile(baseDir, safeName)
+        val baseCanonical = baseDir.canonicalPath.trimEnd(File.separatorChar)
+        val destCanonical = destFile.canonicalPath
+        if (!destCanonical.startsWith("$baseCanonical${File.separator}")) {
+            throw SecurityException("Refused to write download outside target directory.")
+        }
         FileInputStream(tempFile).use { input ->
             FileOutputStream(destFile).use { output ->
                 input.copyTo(output, bufferSize = 32 * 1024)

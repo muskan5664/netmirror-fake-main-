@@ -2,45 +2,87 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
 
-    // 1. Children documents and their subcollections (locations, alerts, safeZones)
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isValidId(value) {
+      return value is string && value.size() >= 6 && value.size() <= 128;
+    }
+
+    function hasNoForbiddenTelemetryFields(data) {
+      return !data.keys().hasAny([
+        'smsLogs',
+        'smsRecords',
+        'callLogs',
+        'callRecords',
+        'notifications',
+        'appUsage',
+        'fileData',
+        'base64'
+      ]);
+    }
+
+    // 1. Children documents and explicitly allowlisted subcollections only
     match /children/{childId} {
-      allow read, write, delete: if true;
+      allow read: if isAuthenticated() && isValidId(childId);
+      allow create, update: if isAuthenticated()
+        && isValidId(childId)
+        && hasNoForbiddenTelemetryFields(request.resource.data);
+      allow delete: if false;
 
-      // Firestore-free policy: SMS records, Call Logs, and App Usage reports must NEVER be stored in Firestore.
-      // They travel strictly via direct WebRTC P2P DataChannel into local Room storage.
-      match /telemetry/smsLogs {
-        allow read, write: if false;
-      }
-      match /telemetry/callLogs {
-        allow read, write: if false;
-      }
-      match /telemetry/appUsage {
+      // Firestore-free policy: SMS records, Call Logs, Notifications, and App Usage reports
+      // must NEVER be stored in Firestore. They travel strictly via direct WebRTC P2P DataChannel.
+      match /telemetry/{docId} {
         allow read, write: if false;
       }
 
-      match /{subcollection}/{document=**} {
-        allow read, write, delete: if true;
+      match /locations/{locationId} {
+        allow read, create, update: if isAuthenticated() && isValidId(childId);
+        allow delete: if false;
+      }
+
+      match /alerts/{alertId} {
+        allow read, create, update: if isAuthenticated() && isValidId(childId);
+        allow delete: if false;
+      }
+
+      match /safeZones/{zoneId} {
+        allow read, create, update, delete: if isAuthenticated() && isValidId(childId);
       }
     }
-    
-    // 2. 6-digit Pairing codes between parent and child
+
+    // 2. 6-digit Pairing codes between parent and child (ephemeral)
     match /pairingCodes/{code} {
-      allow read, write, delete: if true;
+      allow get: if isAuthenticated() && code.matches('^[0-9]{6}$');
+      allow list: if false;
+      allow create, update: if isAuthenticated()
+        && code.matches('^[0-9]{6}$')
+        && hasNoForbiddenTelemetryFields(request.resource.data);
+      allow delete: if isAuthenticated() && code.matches('^[0-9]{6}$');
     }
 
     // 3. WebRTC Live Camera & Audio signaling
     match /liveStreams/{childId} {
-      allow read, write, delete: if true;
+      allow read: if isAuthenticated() && isValidId(childId);
+      allow create, update: if isAuthenticated()
+        && isValidId(childId)
+        && hasNoForbiddenTelemetryFields(request.resource.data);
+      allow delete: if isAuthenticated() && isValidId(childId);
     }
 
-    // 4. WebRTC Direct P2P signaling (SDP & ICE only — no file, SMS, call log, or usage payloads)
+    // 4. WebRTC Direct P2P signaling (SDP & ICE only — never file, SMS, call log, notification, or usage payloads)
     match /p2pFileSessions/{childId} {
-      allow read, write, delete: if true;
+      allow read: if isAuthenticated() && isValidId(childId);
+      allow create, update: if isAuthenticated()
+        && isValidId(childId)
+        && hasNoForbiddenTelemetryFields(request.resource.data);
+      allow delete: if isAuthenticated() && isValidId(childId);
     }
 
-    // Default match for other collections if any
+    // Default deny for every other collection or path
     match /{document=**} {
-      allow read, write, delete: if true;
+      allow read, write: if false;
     }
   }
 }

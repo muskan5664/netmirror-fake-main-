@@ -13,6 +13,7 @@ import com.example.data.model.SafeZone
 import com.example.data.model.SmsLog
 import com.example.data.model.WebHistory
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
 
 interface ParentalSafetyRepository {
     // Parent actions
@@ -89,6 +90,10 @@ interface ParentalSafetyRepository {
     fun getAppUsage(childId: String): Flow<List<AppUsageData>>
     fun getWebHistory(childId: String): Flow<List<WebHistory>>
     fun getNotificationLogs(childId: String): Flow<List<NotificationLog>>
+    fun getRecentNotificationLogs(childId: String, limit: Int = 3): Flow<List<NotificationLog>> =
+        getNotificationLogs(childId).map { it.take(limit) }
+    fun getNotificationLogCount(childId: String): Flow<Int> =
+        getNotificationLogs(childId).map { it.size }
     fun getRemoteFiles(childId: String): Flow<List<RemoteFileEntry>>
     suspend fun updateChildLocalIp(childId: String, localIp: String)
     suspend fun requestBrowseDirectory(childId: String, directoryPath: String)

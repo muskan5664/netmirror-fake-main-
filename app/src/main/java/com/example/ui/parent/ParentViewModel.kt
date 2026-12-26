@@ -113,7 +113,8 @@ class ParentViewModel(
     }
 
     fun generatePairingCode() {
-        val code = (100000..999999).random().toString()
+        val secureRandom = java.security.SecureRandom()
+        val code = (100000 + secureRandom.nextInt(900000)).toString()
         _pairingCode.value = code
         _isGeneratingCode.value = true
         _isPairingCodeSynced.value = false

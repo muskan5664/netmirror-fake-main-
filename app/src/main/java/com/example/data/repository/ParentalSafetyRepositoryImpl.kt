@@ -31,6 +31,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
@@ -458,8 +459,8 @@ class ParentalSafetyRepositoryImpl(
 
         fun emitMerged() {
             val map = linkedMapOf<String, Child>()
-            // Only merge local cache BEFORE server confirms the live list; once server responds, Firestore is source of truth
-            if (!legacySyncedFromServer && !arraySyncedFromServer) {
+            // Keep local cache until BOTH legacy and array queries confirm from server so multi-child pairs never flicker
+            if (!(legacySyncedFromServer && arraySyncedFromServer)) {
                 for (c in getLocalChildren(cleanParentId)) {
                     map[c.id] = c
                 }
@@ -542,7 +543,7 @@ class ParentalSafetyRepositoryImpl(
             listenerArray?.remove()
             localPrefs.unregisterOnSharedPreferenceChangeListener(prefListener)
         }
-    }
+    }.distinctUntilChanged()
 
     override suspend fun removeChild(childId: String) {
         removeLocalChild(childId)
@@ -1497,6 +1498,16 @@ class ParentalSafetyRepositoryImpl(
         // Strictly Firestore-free: read directly from Parent's local encrypted Room history.
         if (childId.isEmpty()) return kotlinx.coroutines.flow.flowOf(emptyList())
         return localSyncRepository.observeParentNotifications(childId)
+    }
+
+    override fun getRecentNotificationLogs(childId: String, limit: Int): Flow<List<NotificationLog>> {
+        if (childId.isEmpty()) return kotlinx.coroutines.flow.flowOf(emptyList())
+        return localSyncRepository.observeRecentParentNotifications(childId, limit)
+    }
+
+    override fun getNotificationLogCount(childId: String): Flow<Int> {
+        if (childId.isEmpty()) return kotlinx.coroutines.flow.flowOf(0)
+        return localSyncRepository.observeParentNotificationCount(childId)
     }
 
     override suspend fun requestRemoteFileSync(childId: String) {

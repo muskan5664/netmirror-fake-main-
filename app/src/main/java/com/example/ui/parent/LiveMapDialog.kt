@@ -77,13 +77,16 @@ fun LiveMapDialog(
 
     val lat = if (hasValidLocation) child.lastLocation!!.latitude else 0.0
     val lng = if (hasValidLocation) child.lastLocation!!.longitude else 0.0
+    val validBounds = lat.isFinite() && lng.isFinite() && lat in -90.0..90.0 && lng in -180.0..180.0
+    val safeLat = if (validBounds) lat else 0.0
+    val safeLng = if (validBounds) lng else 0.0
     val acc = child.lastLocation?.accuracy ?: 15f
     val childName = child.name.ifEmpty { "Child" }
+    val escapedChildName = remember(childName) { LiveMapSecurity.escapeHtmlText(childName) }
 
-    val mapUrl = remember(lat, lng, isSatelliteView, hasValidLocation) {
-        if (!hasValidLocation) "" else {
-            val mapType = if (isSatelliteView) "satellite" else "roadmap"
-            // OpenStreetMap static and interactive embedded HTML
+    val mapUrl = remember(safeLat, safeLng, isSatelliteView, hasValidLocation, escapedChildName) {
+        if (!hasValidLocation || !validBounds) "" else {
+            // OpenStreetMap static and interactive embedded HTML (strictly escaped text & validated coords)
         """
         <!DOCTYPE html>
         <html>
@@ -150,11 +153,11 @@ fun LiveMapDialog(
             <div id="map-container">
                 <iframe 
                     id="map-frame"
-                    src="https://www.openstreetmap.org/export/embed.html?bbox=${lng - 0.006}%2C${lat - 0.004}%2C${lng + 0.006}%2C${lat + 0.004}&amp;layer=${if (isSatelliteView) "hot" else "mapnik"}"
+                    src="https://www.openstreetmap.org/export/embed.html?bbox=${safeLng - 0.006}%2C${safeLat - 0.004}%2C${safeLng + 0.006}%2C${safeLat + 0.004}&amp;layer=${if (isSatelliteView) "hot" else "mapnik"}"
                     loading="eager">
                 </iframe>
                 <div class="center-marker">
-                    <div class="name-tag">$childName</div>
+                    <div class="name-tag">$escapedChildName</div>
                     <div class="pin-pulse">
                         <div class="radar-wave"></div>
                         <div class="pin-core"></div>
@@ -232,13 +235,22 @@ fun LiveMapDialog(
                         factory = { ctx ->
                             WebView(ctx).apply {
                                 settings.javaScriptEnabled = true
-                                settings.domStorageEnabled = true
-                                settings.databaseEnabled = true
-                                settings.allowFileAccess = true
+                                settings.domStorageEnabled = false
+                                settings.databaseEnabled = false
+                                settings.allowFileAccess = false
+                                settings.allowContentAccess = false
                                 settings.loadsImagesAutomatically = true
-                                settings.mixedContentMode = android.webkit.WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                                settings.mixedContentMode = android.webkit.WebSettings.MIXED_CONTENT_NEVER_ALLOW
                                 settings.cacheMode = android.webkit.WebSettings.LOAD_DEFAULT
                                 webViewClient = object : WebViewClient() {
+                                    override fun shouldOverrideUrlLoading(
+                                        view: WebView?,
+                                        request: android.webkit.WebResourceRequest?
+                                    ): Boolean {
+                                        val targetUrl = request?.url?.toString().orEmpty()
+                                        return !LiveMapSecurity.isAllowedMapUrl(targetUrl)
+                                    }
+
                                     override fun onPageFinished(view: WebView?, url: String?) {
                                         super.onPageFinished(view, url)
                                         isMapLoaded = true
@@ -441,3 +453,37 @@ fun LiveMapDialog(
         }
     }
 }
+
+object LiveMapSecurity {
+    fun escapeHtmlText(input: String): String {
+        if (input.isEmpty()) return ""
+        val sb = StringBuilder(input.length + 16)
+        for (ch in input) {
+            when (ch) {
+                '&' -> sb.append("&amp;")
+                '<' -> sb.append("&lt;")
+                '>' -> sb.append("&gt;")
+                '"' -> sb.append("&quot;")
+                '\'' -> sb.append("&#39;")
+                else -> sb.append(ch)
+            }
+        }
+        return sb.toString()
+    }
+
+    fun isAllowedMapUrl(url: String): Boolean {
+        val trimmed = url.trim()
+        if (trimmed.isEmpty()) return false
+        return try {
+            val uri = java.net.URI(trimmed)
+            val scheme = uri.scheme?.lowercase() ?: return false
+            if (scheme != "https") return false
+            if (uri.userInfo != null) return false
+            val host = uri.host?.lowercase() ?: return false
+            host == "openstreetmap.org" || host.endsWith(".openstreetmap.org")
+        } catch (_: Exception) {
+            false
+        }
+    }
+}
+

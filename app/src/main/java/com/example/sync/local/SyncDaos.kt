@@ -138,7 +138,7 @@ interface ParentHistoryDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertSmsBatch(records: List<ParentSmsEntity>)
 
-    @Query("SELECT * FROM parent_sms_history WHERE childId = :childId ORDER BY timestamp DESC")
+    @Query("SELECT * FROM parent_sms_history WHERE childId = :childId ORDER BY timestamp DESC LIMIT 500")
     fun observeAllSmsForChild(childId: String): Flow<List<ParentSmsEntity>>
 
     @Query("SELECT * FROM parent_sms_history WHERE childId = :childId ORDER BY timestamp DESC LIMIT :limit OFFSET :offset")
@@ -158,7 +158,7 @@ interface ParentHistoryDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertCallBatch(records: List<ParentCallEntity>)
 
-    @Query("SELECT * FROM parent_call_history WHERE childId = :childId ORDER BY timestamp DESC")
+    @Query("SELECT * FROM parent_call_history WHERE childId = :childId ORDER BY timestamp DESC LIMIT 500")
     fun observeAllCallsForChild(childId: String): Flow<List<ParentCallEntity>>
 
     @Query("SELECT * FROM parent_call_history WHERE childId = :childId ORDER BY timestamp DESC LIMIT :limit OFFSET :offset")
@@ -191,6 +191,9 @@ interface ParentHistoryDao {
 
     @Query("SELECT * FROM parent_notification_history WHERE childId = :childId ORDER BY timestamp DESC LIMIT 200")
     fun observeAllNotificationsForChild(childId: String): Flow<List<ParentNotificationEntity>>
+
+    @Query("SELECT * FROM parent_notification_history WHERE childId = :childId ORDER BY timestamp DESC LIMIT :limit")
+    fun observeRecentNotificationsForChild(childId: String, limit: Int = 3): Flow<List<ParentNotificationEntity>>
 
     @Query("SELECT COUNT(*) FROM parent_notification_history WHERE childId = :childId")
     fun observeNotificationCount(childId: String): Flow<Int>

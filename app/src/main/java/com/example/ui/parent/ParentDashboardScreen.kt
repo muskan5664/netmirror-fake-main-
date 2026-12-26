@@ -999,12 +999,12 @@ fun ChildCard(
     val fallbackNotifListenerFlow = remember { MutableStateFlow<Boolean?>(null) }
     val fallbackSyncingNotifFlow = remember { MutableStateFlow(false) }
 
-    val isOnline by (p2pClient?.isChildOnline ?: fallbackOnlineFlow).collectAsState()
-    val p2pConnState by (p2pClient?.connectionState ?: fallbackConnFlow).collectAsState()
-    val liveDeviceStatus by (p2pClient?.liveDeviceStatus ?: fallbackStatusFlow).collectAsState()
-    val liveHeartbeatAt by (p2pClient?.lastHeartbeatAt ?: fallbackHeartbeatFlow).collectAsState()
-    val childNotifListenerEnabled by (p2pClient?.childNotifListenerEnabled ?: fallbackNotifListenerFlow).collectAsState()
-    val isSyncingNotifications by (p2pClient?.isSyncingNotifications ?: fallbackSyncingNotifFlow).collectAsState()
+    val isOnline by (p2pClient?.isChildOnline ?: fallbackOnlineFlow).collectAsStateWithLifecycle()
+    val p2pConnState by (p2pClient?.connectionState ?: fallbackConnFlow).collectAsStateWithLifecycle()
+    val liveDeviceStatus by (p2pClient?.liveDeviceStatus ?: fallbackStatusFlow).collectAsStateWithLifecycle()
+    val liveHeartbeatAt by (p2pClient?.lastHeartbeatAt ?: fallbackHeartbeatFlow).collectAsStateWithLifecycle()
+    val childNotifListenerEnabled by (p2pClient?.childNotifListenerEnabled ?: fallbackNotifListenerFlow).collectAsStateWithLifecycle()
+    val isSyncingNotifications by (p2pClient?.isSyncingNotifications ?: fallbackSyncingNotifFlow).collectAsStateWithLifecycle()
 
     val isConnectingP2p = !isOnline && (
         p2pConnState == P2pConnectionState.CONNECTING ||
@@ -1020,9 +1020,11 @@ fun ChildCard(
     val effectivePlugType = liveDeviceStatus?.plugType ?: savedDeviceStatus?.plugType ?: "NONE"
 
     val appUsageFlow = remember(child.id) { repository.getAppUsage(child.id) }
-    val notifLogsFlow = remember(child.id) { repository.getNotificationLogs(child.id) }
+    val recentNotifsFlow = remember(child.id) { repository.getRecentNotificationLogs(child.id, limit = 3) }
+    val notifCountFlow = remember(child.id) { repository.getNotificationLogCount(child.id) }
     val appUsage by appUsageFlow.collectAsStateWithLifecycle(initialValue = emptyList())
-    val notifLogs by notifLogsFlow.collectAsStateWithLifecycle(initialValue = emptyList())
+    val recentNotifs by recentNotifsFlow.collectAsStateWithLifecycle(initialValue = emptyList())
+    val notifTotalCount by notifCountFlow.collectAsStateWithLifecycle(initialValue = 0)
 
     val totalScreenMinutes = remember(appUsage) { appUsage.sumOf { it.timeInUseMinutes } }
     val missingPermissionsCount = remember(child.permissionStatus) {
@@ -1526,8 +1528,8 @@ fun ChildCard(
                     val notifSubtitle = when {
                         childNotifListenerEnabled == false -> "Notification Access is OFF on child phone"
                         isSyncingNotifications -> "Syncing notifications via WebRTC P2P..."
-                        notifLogs.isNotEmpty() && isOnline -> "Live WebRTC P2P • Auto-updating"
-                        notifLogs.isNotEmpty() -> "Saved locally • Auto-syncs on P2P connect"
+                        notifTotalCount > 0 && isOnline -> "Live WebRTC P2P • Auto-updating"
+                        notifTotalCount > 0 -> "Saved locally • Auto-syncs on P2P connect"
                         isOnline -> "Live WebRTC P2P • Waiting for new alerts"
                         else -> "Direct WebRTC P2P • Zero Firestore"
                     }
@@ -1535,11 +1537,10 @@ fun ChildCard(
                         icon = Icons.Filled.Notifications,
                         title = "Notification Monitoring",
                         subtitle = notifSubtitle,
-                        badgeCount = notifLogs.size,
+                        badgeCount = notifTotalCount,
                         onClick = { onOpenActivityTab(3) }
                     )
-                    if (notifLogs.isNotEmpty()) {
-                        val recentNotifs = remember(notifLogs) { notifLogs.take(3) }
+                    if (recentNotifs.isNotEmpty()) {
                         val notifTimeFormat = remember {
                             java.text.SimpleDateFormat("hh:mm a", Locale.getDefault())
                         }
@@ -1565,7 +1566,7 @@ fun ChildCard(
                                         color = MaterialTheme.colorScheme.primary
                                     )
                                     Text(
-                                        text = "View all (${notifLogs.size})",
+                                        text = "View all ($notifTotalCount)",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.primary
                                     )

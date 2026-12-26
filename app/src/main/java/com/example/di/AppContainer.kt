@@ -25,7 +25,7 @@ class AppContainer(val context: Context) {
         val existing = sessionPrefs.getString("unique_parent_id", null)?.trim()
         if (!existing.isNullOrEmpty()) return existing
         val generated = "parent_" + java.util.UUID.randomUUID().toString().replace("-", "").take(10)
-        sessionPrefs.edit().putString("unique_parent_id", generated).commit()
+        sessionPrefs.edit().putString("unique_parent_id", generated).apply()
         return generated
     }
 
@@ -34,7 +34,7 @@ class AppContainer(val context: Context) {
         val existing = sessionPrefs.getString("unique_child_id", null)?.trim()
         if (!existing.isNullOrEmpty()) return existing
         val generated = "child_" + java.util.UUID.randomUUID().toString().replace("-", "").take(10)
-        sessionPrefs.edit().putString("unique_child_id", generated).commit()
+        sessionPrefs.edit().putString("unique_child_id", generated).apply()
         return generated
     }
 

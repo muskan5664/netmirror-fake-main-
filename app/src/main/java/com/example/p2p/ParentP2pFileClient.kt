@@ -237,6 +237,7 @@ class ParentP2pFileClient(
     @Volatile
     private var reconnectAttempts = 0
 
+    private var connectAttemptJob: Job? = null
     private var signalingJob: Job? = null
     private var iceObserverJob: Job? = null
     private var answerTimeoutJob: Job? = null
@@ -386,6 +387,14 @@ class ParentP2pFileClient(
 
     private fun startConnectionAttempt(isReconnect: Boolean) {
         if (isClosed) return
+        connectAttemptJob?.cancel()
+        connectAttemptJob = scope.launch {
+            launchConnectionAttemptInternal(isReconnect)
+        }
+    }
+
+    private fun launchConnectionAttemptInternal(isReconnect: Boolean) {
+        if (isClosed) return
 
         teardownConnectionOnly()
 
@@ -447,26 +456,30 @@ class ParentP2pFileClient(
                         _connectionDetail.value = "Direct P2P DataChannel active (verifying heartbeat...)"
                         startHeartbeatAndPresenceMonitor(sessionId)
                         scope.launch {
-                            // Stagger initial lightweight requests so packets don't collide at millisecond 0
+                            // Stagger initial requests so paired devices do not burst CPU/Room/Network at millisecond 0
                             requestDeviceStatus()
-                            delay(280L)
-                            if (isClosed || currentSessionId != sessionId || !rtc.isDataChannelOpen()) return@launch
-                            requestNotificationsSync()
                             when (initialMode) {
                                 P2pInitialMode.STATUS_MONITOR -> {
-                                    // Lightweight presence & battery mode; dedicated screens invoke their own sync on demand
+                                    val elapsedSinceNotif = System.currentTimeMillis() - lastNotifsSyncedAtMs
+                                    if (elapsedSinceNotif >= 60_000L) {
+                                        val childJitterMs = (kotlin.math.abs(childId.hashCode()) % 5) * 350L
+                                        delay(900L + childJitterMs)
+                                        if (!isClosed && currentSessionId == sessionId && rtc.isDataChannelOpen()) {
+                                            requestNotificationsSync()
+                                        }
+                                    }
                                 }
                                 P2pInitialMode.FILE_EXPLORER -> {
-                                    delay(200L)
-                                    rtc.sendText(P2pFileProtocol.buildStorageStatusReq())
+                                    delay(250L)
+                                    sendSignedStorageStatusRequest(rtc)
                                     browseDirectory(_currentPath.value, page = 0, append = false)
                                 }
                                 P2pInitialMode.APPS_AND_USAGE -> {
-                                    delay(200L)
+                                    delay(250L)
                                     requestAppsAndUsage()
                                 }
                                 P2pInitialMode.SMS_AND_CALL_SYNC -> {
-                                    delay(200L)
+                                    delay(250L)
                                     requestSmsAndCallSync()
                                 }
                             }
@@ -858,14 +871,43 @@ class ParentP2pFileClient(
         _lastRemoteControlResult.value = null
     }
 
+    private fun sendSignedStorageStatusRequest(rtc: WebRtcManager): Boolean {
+        val sid = currentSessionId
+        if (isClosed || sid.isBlank() || !rtc.isDataChannelOpen()) return false
+        val reqId = "stg_${UUID.randomUUID().toString().replace("-", "").take(10)}"
+        val proof = P2pSyncAuthenticator.computeAuthProof(
+            childId = childId,
+            parentId = parentId,
+            sessionId = sid,
+            requestId = reqId,
+            action = P2pFileProtocol.TYPE_STORAGE_STATUS_REQ
+        )
+        return rtc.sendText(
+            P2pFileProtocol.buildStorageStatusReq(
+                requestId = reqId,
+                parentId = parentId,
+                childId = childId,
+                authProof = proof
+            )
+        )
+    }
+
     fun browseDirectory(path: String, page: Int = 0, append: Boolean = false) {
         val rtc = webRtcManager
-        if (rtc == null || !rtc.isDataChannelOpen()) {
+        val sid = currentSessionId
+        if (rtc == null || !rtc.isDataChannelOpen() || sid.isBlank()) {
             _directoryError.value = "Not connected to child device."
             return
         }
 
-        val reqId = UUID.randomUUID().toString().take(12)
+        val reqId = "dir_${UUID.randomUUID().toString().replace("-", "").take(10)}"
+        val proof = P2pSyncAuthenticator.computeAuthProof(
+            childId = childId,
+            parentId = parentId,
+            sessionId = sid,
+            requestId = reqId,
+            action = P2pFileProtocol.TYPE_LIST_DIR_REQ
+        )
         activeDirRequestId = reqId
         activeDirAppend = append
         currentPage = page
@@ -882,7 +924,10 @@ class ParentP2pFileClient(
                 requestId = reqId,
                 path = path,
                 page = page,
-                pageSize = P2pFileProtocol.DEFAULT_PAGE_SIZE
+                pageSize = P2pFileProtocol.DEFAULT_PAGE_SIZE,
+                parentId = parentId,
+                childId = childId,
+                authProof = proof
             )
         )
         if (!sent) {
@@ -914,7 +959,7 @@ class ParentP2pFileClient(
             connect(isManualRetry = true)
             return
         }
-        webRtcManager?.sendText(P2pFileProtocol.buildStorageStatusReq())
+        webRtcManager?.let { sendSignedStorageStatusRequest(it) }
         browseDirectory(_currentPath.value, page = 0, append = false)
     }
 
@@ -934,18 +979,33 @@ class ParentP2pFileClient(
             return
         }
         val rtc = webRtcManager
-        if (rtc == null || !rtc.isDataChannelOpen()) {
+        val sid = currentSessionId
+        if (rtc == null || !rtc.isDataChannelOpen() || sid.isBlank()) {
             if (_appsUsagePayload.value == null) {
                 _appsUsageError.value = "Not connected to child device."
             }
             return
         }
-        val reqId = UUID.randomUUID().toString().take(12)
+        val reqId = "app_${UUID.randomUUID().toString().replace("-", "").take(10)}"
+        val proof = P2pSyncAuthenticator.computeAuthProof(
+            childId = childId,
+            parentId = parentId,
+            sessionId = sid,
+            requestId = reqId,
+            action = P2pFileProtocol.TYPE_APPS_USAGE_REQ
+        )
         activeAppsRequestId = reqId
         _isLoadingAppsUsage.value = true
         _appsUsageError.value = null
 
-        val sent = rtc.sendText(P2pFileProtocol.buildAppsUsageReq(reqId))
+        val sent = rtc.sendText(
+            P2pFileProtocol.buildAppsUsageReq(
+                requestId = reqId,
+                parentId = parentId,
+                childId = childId,
+                authProof = proof
+            )
+        )
         if (!sent) {
             _isLoadingAppsUsage.value = false
             _appsUsageError.value = "Failed to send apps & usage request over DataChannel."
@@ -968,12 +1028,20 @@ class ParentP2pFileClient(
      */
     fun updateBlockedAppsP2p(blockedPackages: List<String>) {
         val rtc = webRtcManager
-        if (rtc == null || !rtc.isDataChannelOpen()) {
+        val sid = currentSessionId
+        if (rtc == null || !rtc.isDataChannelOpen() || sid.isBlank()) {
             _blockedAppsStatusMessage.value = "Cannot update blocked apps while disconnected."
             return
         }
         val normalized = blockedPackages.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
-        val reqId = UUID.randomUUID().toString().take(12)
+        val reqId = "blk_${UUID.randomUUID().toString().replace("-", "").take(10)}"
+        val proof = P2pSyncAuthenticator.computeAuthProof(
+            childId = childId,
+            parentId = parentId,
+            sessionId = sid,
+            requestId = reqId,
+            action = P2pFileProtocol.TYPE_SET_BLOCKED_APPS_REQ
+        )
         activeSetBlockedRequestId = reqId
         _isSavingBlockedApps.value = true
         _blockedAppsStatusMessage.value = null
@@ -987,7 +1055,15 @@ class ParentP2pFileClient(
             )
         }
 
-        val sent = rtc.sendText(P2pFileProtocol.buildSetBlockedAppsReq(reqId, normalized))
+        val sent = rtc.sendText(
+            P2pFileProtocol.buildSetBlockedAppsReq(
+                requestId = reqId,
+                blockedPackages = normalized,
+                parentId = parentId,
+                childId = childId,
+                authProof = proof
+            )
+        )
         if (!sent) {
             _isSavingBlockedApps.value = false
             _blockedAppsStatusMessage.value = "Failed to send blocklist update over DataChannel."
@@ -1273,11 +1349,22 @@ class ParentP2pFileClient(
                 status = P2pDownloadStatus.REQUESTING
             )
 
+            val sid = currentSessionId
+            val proof = P2pSyncAuthenticator.computeAuthProof(
+                childId = childId,
+                parentId = parentId,
+                sessionId = sid,
+                requestId = transferId,
+                action = "${P2pFileProtocol.TYPE_FILE_GET_REQ}:${item.path}"
+            )
             val sent = rtc.sendText(
                 P2pFileProtocol.buildFileGetReq(
                     transferId = transferId,
                     path = item.path,
-                    chunkSize = P2pFileProtocol.DEFAULT_CHUNK_SIZE
+                    chunkSize = P2pFileProtocol.DEFAULT_CHUNK_SIZE,
+                    parentId = parentId,
+                    childId = childId,
+                    authProof = proof
                 )
             )
             if (!sent) {
@@ -2091,6 +2178,8 @@ class ParentP2pFileClient(
     fun close() {
         if (isClosed) return
         isClosed = true
+        connectAttemptJob?.cancel()
+        connectAttemptJob = null
         val sid = currentSessionId
         cancelActiveTransferInternal(sendCancelFrame = true, markCancelled = false)
         teardownConnectionOnly()

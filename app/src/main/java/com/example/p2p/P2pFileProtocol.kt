@@ -398,8 +398,18 @@ object P2pFileProtocol {
     fun buildPong(ts: Long = System.currentTimeMillis()): String =
         JSONObject().put("type", TYPE_PONG).put("ts", ts).toString()
 
-    fun buildStorageStatusReq(): String =
-        JSONObject().put("type", TYPE_STORAGE_STATUS_REQ).toString()
+    fun buildStorageStatusReq(
+        requestId: String = "",
+        parentId: String = "",
+        childId: String = "",
+        authProof: String = ""
+    ): String = JSONObject()
+        .put("type", TYPE_STORAGE_STATUS_REQ)
+        .put("requestId", requestId)
+        .put("parentId", parentId)
+        .put("childId", childId)
+        .put("authProof", authProof)
+        .toString()
 
     fun buildStorageStatusRes(status: P2pStorageStatus): String =
         JSONObject()
@@ -422,13 +432,19 @@ object P2pFileProtocol {
         requestId: String,
         path: String,
         page: Int = 0,
-        pageSize: Int = DEFAULT_PAGE_SIZE
+        pageSize: Int = DEFAULT_PAGE_SIZE,
+        parentId: String = "",
+        childId: String = "",
+        authProof: String = ""
     ): String = JSONObject()
         .put("type", TYPE_LIST_DIR_REQ)
         .put("requestId", requestId)
         .put("path", path)
         .put("page", page)
         .put("pageSize", pageSize)
+        .put("parentId", parentId)
+        .put("childId", childId)
+        .put("authProof", authProof)
         .toString()
 
     fun buildListDirRes(page: P2pDirectoryPage): String {
@@ -496,12 +512,18 @@ object P2pFileProtocol {
     fun buildFileGetReq(
         transferId: String,
         path: String,
-        chunkSize: Int = DEFAULT_CHUNK_SIZE
+        chunkSize: Int = DEFAULT_CHUNK_SIZE,
+        parentId: String = "",
+        childId: String = "",
+        authProof: String = ""
     ): String = JSONObject()
         .put("type", TYPE_FILE_GET_REQ)
         .put("transferId", normalizeTransferId(transferId))
         .put("path", path)
         .put("chunkSize", chunkSize.coerceIn(4096, MAX_CHUNK_SIZE))
+        .put("parentId", parentId)
+        .put("childId", childId)
+        .put("authProof", authProof)
         .toString()
 
     fun buildFileMeta(meta: P2pFileMetadata): String = JSONObject()
@@ -552,9 +574,17 @@ object P2pFileProtocol {
         .put("message", message)
         .toString()
 
-    fun buildAppsUsageReq(requestId: String): String = JSONObject()
+    fun buildAppsUsageReq(
+        requestId: String,
+        parentId: String = "",
+        childId: String = "",
+        authProof: String = ""
+    ): String = JSONObject()
         .put("type", TYPE_APPS_USAGE_REQ)
         .put("requestId", requestId)
+        .put("parentId", parentId)
+        .put("childId", childId)
+        .put("authProof", authProof)
         .toString()
 
     fun buildAppsUsageRes(payload: P2pAppsUsagePayload): String {
@@ -628,13 +658,22 @@ object P2pFileProtocol {
         )
     }
 
-    fun buildSetBlockedAppsReq(requestId: String, blockedPackages: List<String>): String {
+    fun buildSetBlockedAppsReq(
+        requestId: String,
+        blockedPackages: List<String>,
+        parentId: String = "",
+        childId: String = "",
+        authProof: String = ""
+    ): String {
         val arr = JSONArray()
         blockedPackages.distinct().forEach { arr.put(it) }
         return JSONObject()
             .put("type", TYPE_SET_BLOCKED_APPS_REQ)
             .put("requestId", requestId)
             .put("blockedPackages", arr)
+            .put("parentId", parentId)
+            .put("childId", childId)
+            .put("authProof", authProof)
             .toString()
     }
 

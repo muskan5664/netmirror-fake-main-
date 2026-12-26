@@ -40,7 +40,6 @@ class LocationTrackingService : Service() {
 
     private val TAG = "LocationTrackingService"
     private lateinit var fusedLocationClient: FusedLocationProviderClient
-    private lateinit var locationCallback: LocationCallback
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var wakeLock: PowerManager.WakeLock? = null
     private var liveStreamJob: Job? = null
@@ -387,53 +386,11 @@ class LocationTrackingService : Service() {
             }
         }
 
-        // Unregister any previous callback before re-registering to avoid stacked listeners
-        if (::locationCallback.isInitialized) {
-            try {
-                fusedLocationClient.removeLocationUpdates(locationCallback)
-            } catch (e: Exception) {
-                // Ignore
-            }
-        }
-
-        // 1. Setup GPS Location Tracking (Purely in-memory cache, STRICT ZERO automatic Firestore writes)
-        val locationRequest = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, 15000L) // 15 seconds in RAM
-            .setMinUpdateIntervalMillis(5000L) // 5 seconds
-            .setMinUpdateDistanceMeters(5f)
-            .build()
-
-        var lastKnownLocation: LocationData? = lastReportedLocation
-        
-        locationCallback = object : LocationCallback() {
-            override fun onLocationResult(locationResult: LocationResult) {
-                val bestLocation = locationResult.lastLocation ?: return
-                val locData = LocationData(
-                    latitude = bestLocation.latitude,
-                    longitude = bestLocation.longitude,
-                    timestamp = System.currentTimeMillis(),
-                    accuracy = bestLocation.accuracy
-                )
-                // STRICT ZERO AUTOMATIC FIRESTORE WRITES:
-                // Only cached in local RAM. Firestore write is ONLY triggered when parent clicks location/sync!
-                lastKnownLocation = locData
-                lastReportedLocation = locData
-                if (bestLocation.hasSpeed()) {
-                    lastReportedSpeedKmh = bestLocation.speed * 3.6f
-                }
-            }
-        }
-
-        if (hasLocationPerm) {
-            try {
-                fusedLocationClient.requestLocationUpdates(
-                    locationRequest,
-                    locationCallback,
-                    Looper.getMainLooper()
-                )
-            } catch (e: Exception) {
-                Log.w(TAG, "requestLocationUpdates failed: ${e.message}")
-            }
-        }
+        // 1. On-demand location only: do NOT run continuous background GPS polling on startup.
+        // Continuous PRIORITY_HIGH_ACCURACY polling keeps the hardware GPS chip searching
+        // (causing the status bar location icon to blink continuously and draining battery).
+        // Location is fetched strictly on-demand via fetchAndPublishLocation() when the Parent
+        // opens Live Map or triggers a refresh.
 
         // 2. Pure On-Demand Sync Listener (never restarted if already active, preventing keep-alive read/write storms)
         if (childSyncJob?.isActive != true) {
@@ -548,7 +505,7 @@ class LocationTrackingService : Service() {
                                     val batteryPct = bm?.getIntProperty(android.os.BatteryManager.BATTERY_PROPERTY_CAPACITY) ?: 100
                                     val isCharging = bm?.isCharging == true
 
-                                    // 1 single combined write for battery, permissions, speed & cached GPS location
+                                    // 1 single combined write for battery, permissions, speed & cached location
                                     repository.updateChildFullSnapshot(
                                         childId = childId,
                                         batteryLevel = batteryPct,
@@ -556,12 +513,11 @@ class LocationTrackingService : Service() {
                                         permissionStatus = collectPermissionStatus(),
                                         speedKmh = lastReportedSpeedKmh,
                                         localIp = null,
-                                        location = lastKnownLocation ?: lastReportedLocation
+                                        location = lastReportedLocation
                                     )
 
-                                    if (lastKnownLocation == null && lastReportedLocation == null) {
-                                        fetchAndPublishLocation(childId, repository)
-                                    }
+                                    // Fetch a single bounded on-demand location fix only when Parent requested it
+                                    fetchAndPublishLocation(childId, repository)
 
                                     // Installed apps, screen time, SMS, and Call Logs are served exclusively
                                     // via WebRTC P2P DataChannel (zero Firestore storage).
@@ -895,14 +851,6 @@ class LocationTrackingService : Service() {
         } catch (e: Exception) {
             // Ignore
         }
-
-        if (::locationCallback.isInitialized) {
-            try {
-                fusedLocationClient.removeLocationUpdates(locationCallback)
-            } catch (e: Exception) {
-                // Ignore
-            }
-        }
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -1040,73 +988,79 @@ class LocationTrackingService : Service() {
             return
         }
 
-        try {
-            var locationPushed = false
-
-            fun pushLocation(loc: Location) {
-                if (locationPushed || loc.latitude == 0.0) return
-                locationPushed = true
-                val locData = LocationData(
-                    latitude = loc.latitude,
-                    longitude = loc.longitude,
-                    timestamp = System.currentTimeMillis(),
-                    accuracy = loc.accuracy
-                )
-                lastReportedLocation = locData
-                lastReportedTime = System.currentTimeMillis()
-                serviceScope.launch {
-                    try {
-                        repository.updateLocation(childId, locData)
-                        Log.d(TAG, "Pushed fresh location update: ${locData.latitude}, ${locData.longitude}")
-                    } catch (e: Exception) {
-                        Log.e(TAG, "Error pushing location update: ${e.message}")
-                    }
+        serviceScope.launch {
+            val cts = com.google.android.gms.tasks.CancellationTokenSource()
+            try {
+                val now = System.currentTimeMillis()
+                // 1. Check instant cached location first (zero hardware GPS wake-up)
+                val cachedFused = try {
+                    withTimeoutOrNull(2_000L) { fusedLocationClient.lastLocation.await() }
+                } catch (_: Exception) {
+                    null
                 }
-            }
+                val isCachedFresh = cachedFused != null &&
+                    cachedFused.latitude != 0.0 &&
+                    (now - cachedFused.time) in 0L..60_000L
 
-            // 1. Try Last Known
-            fusedLocationClient.lastLocation.addOnSuccessListener { loc ->
-                if (loc != null) {
-                    pushLocation(loc)
+                val resolvedLoc: Location? = if (isCachedFresh) {
+                    cachedFused
                 } else {
-                    // 2. Fetch fresh High Accuracy fix immediately
-                    try {
-                        fusedLocationClient.getCurrentLocation(Priority.PRIORITY_HIGH_ACCURACY, null)
-                            .addOnSuccessListener { curLoc ->
-                                if (curLoc != null) {
-                                    pushLocation(curLoc)
-                                }
-                            }
+                    // 2. Single bounded one-shot balanced fix (6s max) so GPS never keeps blinking
+                    val request = CurrentLocationRequest.Builder()
+                        .setPriority(Priority.PRIORITY_BALANCED_POWER_ACCURACY)
+                        .setDurationMillis(6_000L)
+                        .setMaxUpdateAgeMillis(60_000L)
+                        .build()
+                    val fresh = try {
+                        withTimeoutOrNull(7_000L) {
+                            fusedLocationClient.getCurrentLocation(request, cts.token).await()
+                        }
                     } catch (e: Exception) {
                         Log.w(TAG, "getCurrentLocation failed: ${e.message}")
+                        null
                     }
+                    fresh ?: cachedFused ?: readBestLastKnownFromLocationManager()
                 }
-            }.addOnFailureListener {
-                try {
-                    fusedLocationClient.getCurrentLocation(Priority.PRIORITY_HIGH_ACCURACY, null)
-                        .addOnSuccessListener { curLoc ->
-                            if (curLoc != null) {
-                                pushLocation(curLoc)
-                            }
-                        }
-                } catch (e: Exception) {}
-            }
 
-            // 3. Fallback to System LocationManager
+                if (resolvedLoc != null && resolvedLoc.latitude != 0.0) {
+                    val locData = LocationData(
+                        latitude = resolvedLoc.latitude,
+                        longitude = resolvedLoc.longitude,
+                        timestamp = System.currentTimeMillis(),
+                        accuracy = resolvedLoc.accuracy
+                    )
+                    lastReportedLocation = locData
+                    lastReportedTime = locData.timestamp
+                    if (resolvedLoc.hasSpeed()) {
+                        lastReportedSpeedKmh = resolvedLoc.speed * 3.6f
+                    }
+                    repository.updateLocation(childId, locData)
+                    Log.d(TAG, "Pushed on-demand location update (accuracy=${locData.accuracy}m)")
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "fetchAndPublishLocation exception: ${e.message}")
+            } finally {
+                // Guarantee the OS releases location hardware immediately after one-shot lookup
+                cts.cancel()
+            }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun readBestLastKnownFromLocationManager(): Location? {
+        return try {
             val lm = getSystemService(Context.LOCATION_SERVICE) as? android.location.LocationManager
             val providers = lm?.getProviders(true) ?: emptyList()
             var bestLoc: Location? = null
             for (p in providers) {
-                val l = try { lm?.getLastKnownLocation(p) } catch (e: Exception) { null }
-                if (l != null && (bestLoc == null || l.accuracy < bestLoc.accuracy)) {
+                val l = try { lm?.getLastKnownLocation(p) } catch (_: Exception) { null }
+                if (l != null && l.latitude != 0.0 && (bestLoc == null || l.time > bestLoc.time)) {
                     bestLoc = l
                 }
             }
-            if (bestLoc != null) {
-                pushLocation(bestLoc)
-            }
-        } catch (e: Exception) {
-            Log.w(TAG, "fetchAndPublishLocation exception: ${e.message}")
+            bestLoc
+        } catch (_: Exception) {
+            null
         }
     }
 

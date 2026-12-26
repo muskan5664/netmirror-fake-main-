@@ -102,5 +102,48 @@ object P2pSyncAuthenticator {
             providedProof.trim().lowercase().toByteArray(StandardCharsets.UTF_8)
         )
     }
+
+    /**
+     * Fail-closed check used before accepting a WebRTC signaling offer or pushing telemetry.
+     * Rejects blank parent IDs and empty local pairing allowlists.
+     */
+    fun isSignalingParentAuthorized(
+        authorizedParentIds: Set<String>,
+        sessionParentId: String
+    ): Boolean {
+        val cleanParentId = sessionParentId.trim()
+        if (cleanParentId.isEmpty() || authorizedParentIds.isEmpty()) return false
+        return cleanParentId in authorizedParentIds
+    }
 }
+
+/**
+ * Thread-safe bounded replay cache preventing re-execution of previously processed
+ * authenticated DataChannel requests within a session.
+ */
+class P2pReplayGuard(private val maxEntries: Int = 2048) {
+    private val seenKeys = LinkedHashSet<String>()
+
+    @Synchronized
+    fun checkAndRecord(key: String): Boolean {
+        val normalized = key.trim()
+        if (normalized.isEmpty()) return false
+        if (normalized in seenKeys) return false
+        if (seenKeys.size >= maxEntries) {
+            val iterator = seenKeys.iterator()
+            if (iterator.hasNext()) {
+                iterator.next()
+                iterator.remove()
+            }
+        }
+        seenKeys.add(normalized)
+        return true
+    }
+
+    @Synchronized
+    fun clear() {
+        seenKeys.clear()
+    }
+}
+
 

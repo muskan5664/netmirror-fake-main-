@@ -85,7 +85,7 @@ class P2pSmsCallSyncTest {
         assertEquals(1, rawChildSms.size)
         assertFalse(rawChildSms[0].addressEnc.contains(secretNumber))
         assertFalse(rawChildSms[0].bodyEnc.contains("994411"))
-        assertTrue(rawChildSms[0].bodyEnc.startsWith("v1:"))
+        assertTrue(rawChildSms[0].bodyEnc.startsWith("v2:") || rawChildSms[0].bodyEnc.startsWith("v1:"))
 
         // Save to Parent Room DB and verify raw Parent row is also encrypted
         localRepo.saveParentSmsBatch(

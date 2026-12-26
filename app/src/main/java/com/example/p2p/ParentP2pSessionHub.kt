@@ -4,9 +4,15 @@ import android.content.Context
 import android.util.Log
 import com.example.data.repository.ParentalSafetyRepository
 import com.example.sync.local.LocalSyncRepository
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -24,12 +30,15 @@ class ParentP2pSessionHub(
 ) {
     companion object {
         private const val TAG = "ParentP2pSessionHub"
+        private const val MULTI_CHILD_STAGGER_MS = 450L
     }
 
     private val appContext = context.applicationContext
+    private val hubScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val clients = ConcurrentHashMap<String, ParentP2pFileClient>()
     private val clientParentIds = ConcurrentHashMap<String, String>()
     private val lock = Any()
+    private var syncJob: Job? = null
 
     // Incremented whenever a client is added or removed so UI observers re-bind cleanly
     private val _hubVersion = MutableStateFlow(0)
@@ -47,13 +56,14 @@ class ParentP2pSessionHub(
     fun getOrCreateClient(childId: String, parentId: String): ParentP2pFileClient {
         require(childId.isNotBlank()) { "childId must not be blank" }
         val normalizedParent = parentId.ifBlank { "parent" }
-        synchronized(lock) {
+        var replacedClient: ParentP2pFileClient? = null
+        val result = synchronized(lock) {
             val existing = clients[childId]
             val existingParent = clientParentIds[childId]
             if (existing != null && !existing.isClosedClient() && existingParent == normalizedParent) {
                 return existing
             }
-            existing?.close()
+            replacedClient = existing
             val created = ParentP2pFileClient(
                 context = appContext,
                 childId = childId,
@@ -66,8 +76,12 @@ class ParentP2pSessionHub(
             clientParentIds[childId] = normalizedParent
             _hubVersion.value = _hubVersion.value + 1
             Log.d(TAG, "Created shared ParentP2pFileClient for childId=$childId")
-            return created
+            created
         }
+        replacedClient?.let { stale ->
+            hubScope.launch { stale.close() }
+        }
+        return result
     }
 
     fun ensureConnected(childId: String, parentId: String): ParentP2pFileClient {
@@ -83,19 +97,30 @@ class ParentP2pSessionHub(
     }
 
     fun syncDashboardChildren(childIds: Collection<String>, parentId: String) {
-        val desired = childIds.filter { it.isNotBlank() }.toSet()
-        synchronized(lock) {
-            val stale = clients.keys.filter { it !in desired }
-            for (staleId in stale) {
-                clients.remove(staleId)?.close()
-                clientParentIds.remove(staleId)
+        val desired = childIds.filter { it.isNotBlank() }.distinct()
+        val desiredSet = desired.toSet()
+        syncJob?.cancel()
+        syncJob = hubScope.launch {
+            val toClose = mutableListOf<ParentP2pFileClient>()
+            synchronized(lock) {
+                val stale = clients.keys.filter { it !in desiredSet }
+                for (staleId in stale) {
+                    clients.remove(staleId)?.let { toClose.add(it) }
+                    clientParentIds.remove(staleId)
+                }
+                if (toClose.isNotEmpty()) {
+                    _hubVersion.value = _hubVersion.value + 1
+                }
             }
-            if (stale.isNotEmpty()) {
-                _hubVersion.value = _hubVersion.value + 1
+            toClose.forEach { it.close() }
+
+            desired.forEachIndexed { index, childId ->
+                if (index > 0) {
+                    // Stagger PeerConnection + Firestore signaling + DataChannel open across multiple children
+                    delay(MULTI_CHILD_STAGGER_MS)
+                }
+                ensureConnected(childId, parentId)
             }
-        }
-        for (childId in desired) {
-            ensureConnected(childId, parentId)
         }
     }
 
@@ -104,8 +129,9 @@ class ParentP2pSessionHub(
      * Android battery/background limits. Preserves any client with an active file download.
      */
     fun pauseIdleSessions() {
+        syncJob?.cancel()
+        val toClose = mutableListOf<ParentP2pFileClient>()
         synchronized(lock) {
-            var changed = false
             val iterator = clients.entries.iterator()
             while (iterator.hasNext()) {
                 val (childId, client) = iterator.next()
@@ -114,39 +140,46 @@ class ParentP2pSessionHub(
                     dlStatus == P2pDownloadStatus.TRANSFERRING ||
                     dlStatus == P2pDownloadStatus.VERIFYING
                 if (!isDownloading) {
-                    client.close()
+                    toClose.add(client)
                     iterator.remove()
                     clientParentIds.remove(childId)
-                    changed = true
                 }
             }
-            if (changed) {
+            if (toClose.isNotEmpty()) {
                 _hubVersion.value = _hubVersion.value + 1
             }
+        }
+        if (toClose.isNotEmpty()) {
+            hubScope.launch { toClose.forEach { it.close() } }
         }
     }
 
     fun disconnectChild(childId: String) {
         if (childId.isBlank()) return
-        synchronized(lock) {
-            val removed = clients.remove(childId)
+        val removed = synchronized(lock) {
+            val client = clients.remove(childId)
             clientParentIds.remove(childId)
-            removed?.close()
-            if (removed != null) {
+            if (client != null) {
                 _hubVersion.value = _hubVersion.value + 1
             }
+            client
         }
+        removed?.let { hubScope.launch { it.close() } }
     }
 
     fun disconnectAll() {
-        synchronized(lock) {
-            val all = clients.values.toList()
+        syncJob?.cancel()
+        val all = synchronized(lock) {
+            val snapshot = clients.values.toList()
             clients.clear()
             clientParentIds.clear()
-            all.forEach { it.close() }
-            if (all.isNotEmpty()) {
+            if (snapshot.isNotEmpty()) {
                 _hubVersion.value = _hubVersion.value + 1
             }
+            snapshot
+        }
+        if (all.isNotEmpty()) {
+            hubScope.launch { all.forEach { it.close() } }
         }
     }
 }

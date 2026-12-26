@@ -33,6 +33,10 @@ class SafetyAccessibilityService : AccessibilityService() {
     private var lastBlockTime = 0L
     private var lastLockLaunchTime = 0L
     private var lastAppBlockHomeTime = 0L
+    private var cachedBlockedAppsRaw: String = ""
+    private var cachedBlockedAppsList: List<String> = emptyList()
+    private var cachedBlockedWebsitesRaw: String = ""
+    private var cachedBlockedWebsitesList: List<String> = emptyList()
 
     companion object {
         @Volatile
@@ -148,9 +152,26 @@ class SafetyAccessibilityService : AccessibilityService() {
             val isDowntimeActive = isWithinDowntimeWindow(prefs)
             val isLocked = isManuallyLocked || isDowntimeActive
             val blockedAppsStr = prefs.getString("cached_blocked_apps", "") ?: ""
-            val blockedList = blockedAppsStr.split(",").map { it.trim() }.filter { it.isNotEmpty() }
+            if (blockedAppsStr != cachedBlockedAppsRaw) {
+                cachedBlockedAppsRaw = blockedAppsStr
+                cachedBlockedAppsList = if (blockedAppsStr.isBlank()) {
+                    emptyList()
+                } else {
+                    blockedAppsStr.split(",").map { it.trim() }.filter { it.isNotEmpty() }
+                }
+            }
+            val blockedList = cachedBlockedAppsList
             val blockedWebsitesStr = prefs.getString("cached_blocked_websites", "") ?: ""
-            val blockedWebsites = blockedWebsitesStr.split(",").map { it.trim().lowercase() }.filter { it.isNotEmpty() }
+            if (blockedWebsitesStr != cachedBlockedWebsitesRaw) {
+                cachedBlockedWebsitesRaw = blockedWebsitesStr
+                cachedBlockedWebsitesList = if (blockedWebsitesStr.isBlank()) {
+                    emptyList()
+                } else {
+                    blockedWebsitesStr.split(",").map { it.trim().lowercase() }.filter { it.isNotEmpty() }
+                }
+            }
+            val blockedWebsites = cachedBlockedWebsitesList
+            if (!isLocked && blockedList.isEmpty() && blockedWebsites.isEmpty()) return
             val currentTime = System.currentTimeMillis()
             val eventType = event.eventType
 

@@ -28,19 +28,24 @@ class WebRtcManager(private val context: Context) {
         private const val TAG = "WebRtcManager"
         val eglBase: EglBase by lazy { EglBase.create() }
 
+        @Volatile
         private var isInitialized = false
 
         fun initGlobals(context: Context) {
             if (!isInitialized) {
-                try {
-                    val options = PeerConnectionFactory.InitializationOptions.builder(context.applicationContext)
-                        .setEnableInternalTracer(false)
-                        .createInitializationOptions()
-                    PeerConnectionFactory.initialize(options)
-                    isInitialized = true
-                    Log.d(TAG, "WebRTC global initialized")
-                } catch (e: Exception) {
-                    Log.e(TAG, "Error initializing WebRTC globals", e)
+                synchronized(this) {
+                    if (!isInitialized) {
+                        try {
+                            val options = PeerConnectionFactory.InitializationOptions.builder(context.applicationContext)
+                                .setEnableInternalTracer(false)
+                                .createInitializationOptions()
+                            PeerConnectionFactory.initialize(options)
+                            isInitialized = true
+                            Log.d(TAG, "WebRTC global initialized")
+                        } catch (e: Exception) {
+                            Log.e(TAG, "Error initializing WebRTC globals", e)
+                        }
+                    }
                 }
             }
         }
@@ -127,11 +132,10 @@ class WebRtcManager(private val context: Context) {
         }
     }
 
-    init {
-        initGlobals(context)
-    }
+    @Volatile
+    private var isClosed = false
 
-    private val scope = CoroutineScope(Dispatchers.Main)
+    private val scope = CoroutineScope(kotlinx.coroutines.SupervisorJob() + Dispatchers.IO)
 
     private val peerConnectionFactory: PeerConnectionFactory
         get() = getPeerConnectionFactory(context)
@@ -273,7 +277,7 @@ class WebRtcManager(private val context: Context) {
     private fun createStunOnlyDataRtcConfig(): PeerConnection.RTCConfiguration {
         return PeerConnection.RTCConfiguration(p2pStunOnlyServers).apply {
             sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
-            continualGatheringPolicy = PeerConnection.ContinualGatheringPolicy.GATHER_CONTINUALLY
+            continualGatheringPolicy = PeerConnection.ContinualGatheringPolicy.GATHER_ONCE
             bundlePolicy = PeerConnection.BundlePolicy.MAXBUNDLE
             rtcpMuxPolicy = PeerConnection.RtcpMuxPolicy.REQUIRE
             tcpCandidatePolicy = PeerConnection.TcpCandidatePolicy.ENABLED
@@ -1250,14 +1254,16 @@ class WebRtcManager(private val context: Context) {
         onIceCandidateGenerated: (IceCandidate) -> Unit = {},
         onError: (String) -> Unit = {}
     ) {
-        try {
-            resetRemoteIceState()
-            _iceConnectionState.value = PeerConnection.IceConnectionState.NEW
-            _connectionState.value = PeerConnection.PeerConnectionState.CONNECTING
-            _callStatus.value = "Connecting direct P2P..."
+        scope.launch {
+            if (isClosed) return@launch
+            try {
+                resetRemoteIceState()
+                _iceConnectionState.value = PeerConnection.IceConnectionState.NEW
+                _connectionState.value = PeerConnection.PeerConnectionState.CONNECTING
+                _callStatus.value = "Connecting direct P2P..."
 
-            val rtcConfig = createStunOnlyDataRtcConfig()
-            val pc = peerConnectionFactory.createPeerConnection(rtcConfig, object : PeerConnection.Observer {
+                val rtcConfig = createStunOnlyDataRtcConfig()
+                val pc = peerConnectionFactory.createPeerConnection(rtcConfig, object : PeerConnection.Observer {
                 override fun onSignalingChange(state: PeerConnection.SignalingState?) {}
                 override fun onIceConnectionChange(state: PeerConnection.IceConnectionState?) {
                     state?.let {
@@ -1315,60 +1321,66 @@ class WebRtcManager(private val context: Context) {
                 val msg = "Failed to create WebRTC PeerConnection for P2P file session"
                 Log.e(TAG, msg)
                 _connectionState.value = PeerConnection.PeerConnectionState.FAILED
-                scope.launch { onError(msg) }
-                return
+                onError(msg)
+                return@launch
             }
-            peerConnection = pc
-
-            val init = DataChannel.Init().apply {
-                ordered = true
-            }
-            val dc = pc.createDataChannel(channelLabel, init)
-            if (dc == null) {
-                val msg = "Failed to create WebRTC DataChannel"
-                Log.e(TAG, msg)
-                _connectionState.value = PeerConnection.PeerConnectionState.FAILED
-                scope.launch { onError(msg) }
-                return
-            }
-            dataChannel = dc
-            dc.registerObserver(dataChannelObserver)
-
-            val sdpConstraints = MediaConstraints().apply {
-                mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveAudio", "false"))
-                mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveVideo", "false"))
-            }
-            pc.createOffer(object : SdpObserver {
-                override fun onCreateSuccess(desc: SessionDescription?) {
-                    desc?.let { sdp ->
-                        pc.setLocalDescription(object : SdpObserver {
-                            override fun onCreateSuccess(p0: SessionDescription?) {}
-                            override fun onSetSuccess() {
-                                Log.d(TAG, "P2P Offerer local SDP set")
-                                scope.launch { onLocalOfferCreated(sdp) }
-                            }
-                            override fun onCreateFailure(p0: String?) {}
-                            override fun onSetFailure(p0: String?) {
-                                val msg = "Failed setting local P2P offer: ${p0 ?: "unknown"}"
-                                Log.e(TAG, msg)
-                                scope.launch { onError(msg) }
-                            }
-                        }, sdp)
-                    }
+                if (isClosed) {
+                    try { pc.close(); pc.dispose() } catch (_: Exception) {}
+                    return@launch
                 }
-                override fun onSetSuccess() {}
-                override fun onCreateFailure(error: String?) {
-                    val msg = "Failed creating P2P offer: ${error ?: "unknown"}"
+                peerConnection = pc
+
+                val init = DataChannel.Init().apply {
+                    ordered = true
+                }
+                val dc = pc.createDataChannel(channelLabel, init)
+                if (dc == null) {
+                    val msg = "Failed to create WebRTC DataChannel"
                     Log.e(TAG, msg)
-                    scope.launch { onError(msg) }
+                    _connectionState.value = PeerConnection.PeerConnectionState.FAILED
+                    onError(msg)
+                    return@launch
                 }
-                override fun onSetFailure(p0: String?) {}
-            }, sdpConstraints)
-        } catch (e: Exception) {
-            val msg = "P2P offerer initialization error: ${e.message}"
-            Log.e(TAG, msg, e)
-            _connectionState.value = PeerConnection.PeerConnectionState.FAILED
-            scope.launch { onError(msg) }
+                dataChannel = dc
+                dc.registerObserver(dataChannelObserver)
+
+                val sdpConstraints = MediaConstraints().apply {
+                    mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveAudio", "false"))
+                    mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveVideo", "false"))
+                }
+                pc.createOffer(object : SdpObserver {
+                    override fun onCreateSuccess(desc: SessionDescription?) {
+                        desc?.let { sdp ->
+                            if (isClosed) return@let
+                            pc.setLocalDescription(object : SdpObserver {
+                                override fun onCreateSuccess(p0: SessionDescription?) {}
+                                override fun onSetSuccess() {
+                                    Log.d(TAG, "P2P Offerer local SDP set")
+                                    if (!isClosed) scope.launch { onLocalOfferCreated(sdp) }
+                                }
+                                override fun onCreateFailure(p0: String?) {}
+                                override fun onSetFailure(p0: String?) {
+                                    val msg = "Failed setting local P2P offer: ${p0 ?: "unknown"}"
+                                    Log.e(TAG, msg)
+                                    if (!isClosed) scope.launch { onError(msg) }
+                                }
+                            }, sdp)
+                        }
+                    }
+                    override fun onSetSuccess() {}
+                    override fun onCreateFailure(error: String?) {
+                        val msg = "Failed creating P2P offer: ${error ?: "unknown"}"
+                        Log.e(TAG, msg)
+                        if (!isClosed) scope.launch { onError(msg) }
+                    }
+                    override fun onSetFailure(p0: String?) {}
+                }, sdpConstraints)
+            } catch (e: Exception) {
+                val msg = "P2P offerer initialization error: ${e.message}"
+                Log.e(TAG, msg, e)
+                _connectionState.value = PeerConnection.PeerConnectionState.FAILED
+                onError(msg)
+            }
         }
     }
 
@@ -1383,14 +1395,16 @@ class WebRtcManager(private val context: Context) {
         onIceCandidateGenerated: (IceCandidate) -> Unit = {},
         onError: (String) -> Unit = {}
     ) {
-        try {
-            resetRemoteIceState()
-            _iceConnectionState.value = PeerConnection.IceConnectionState.NEW
-            _connectionState.value = PeerConnection.PeerConnectionState.CONNECTING
-            _callStatus.value = "Answering P2P file request..."
+        scope.launch {
+            if (isClosed) return@launch
+            try {
+                resetRemoteIceState()
+                _iceConnectionState.value = PeerConnection.IceConnectionState.NEW
+                _connectionState.value = PeerConnection.PeerConnectionState.CONNECTING
+                _callStatus.value = "Answering P2P file request..."
 
-            val rtcConfig = createStunOnlyDataRtcConfig()
-            val pc = peerConnectionFactory.createPeerConnection(rtcConfig, object : PeerConnection.Observer {
+                val rtcConfig = createStunOnlyDataRtcConfig()
+                val pc = peerConnectionFactory.createPeerConnection(rtcConfig, object : PeerConnection.Observer {
                 override fun onSignalingChange(state: PeerConnection.SignalingState?) {}
                 override fun onIceConnectionChange(state: PeerConnection.IceConnectionState?) {
                     state?.let {
@@ -1451,60 +1465,67 @@ class WebRtcManager(private val context: Context) {
                 val msg = "Failed to create PeerConnection on child device"
                 Log.e(TAG, msg)
                 _connectionState.value = PeerConnection.PeerConnectionState.FAILED
-                scope.launch { onError(msg) }
-                return
+                onError(msg)
+                return@launch
             }
-            peerConnection = pc
+                if (isClosed) {
+                    try { pc.close(); pc.dispose() } catch (_: Exception) {}
+                    return@launch
+                }
+                peerConnection = pc
 
-            val remoteOffer = SessionDescription(SessionDescription.Type.OFFER, offerSdp)
-            pc.setRemoteDescription(object : SdpObserver {
-                override fun onCreateSuccess(p0: SessionDescription?) {}
-                override fun onSetSuccess() {
-                    isRemoteDescriptionSet = true
-                    flushQueuedRemoteCandidates(pc)
-                    val sdpConstraints = MediaConstraints().apply {
-                        mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveAudio", "false"))
-                        mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveVideo", "false"))
-                    }
-                    pc.createAnswer(object : SdpObserver {
-                        override fun onCreateSuccess(answer: SessionDescription?) {
-                            answer?.let { sdp ->
-                                pc.setLocalDescription(object : SdpObserver {
-                                    override fun onCreateSuccess(p0: SessionDescription?) {}
-                                    override fun onSetSuccess() {
-                                        Log.d(TAG, "P2P Answerer local SDP answer set")
-                                        scope.launch { onAnswerCreated(sdp) }
-                                    }
-                                    override fun onCreateFailure(p0: String?) {}
-                                    override fun onSetFailure(p0: String?) {
-                                        val msg = "Failed setting local P2P answer: ${p0 ?: "unknown"}"
-                                        Log.e(TAG, msg)
-                                        scope.launch { onError(msg) }
-                                    }
-                                }, sdp)
+                val remoteOffer = SessionDescription(SessionDescription.Type.OFFER, offerSdp)
+                pc.setRemoteDescription(object : SdpObserver {
+                    override fun onCreateSuccess(p0: SessionDescription?) {}
+                    override fun onSetSuccess() {
+                        if (isClosed) return
+                        isRemoteDescriptionSet = true
+                        flushQueuedRemoteCandidates(pc)
+                        val sdpConstraints = MediaConstraints().apply {
+                            mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveAudio", "false"))
+                            mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveVideo", "false"))
+                        }
+                        pc.createAnswer(object : SdpObserver {
+                            override fun onCreateSuccess(answer: SessionDescription?) {
+                                answer?.let { sdp ->
+                                    if (isClosed) return@let
+                                    pc.setLocalDescription(object : SdpObserver {
+                                        override fun onCreateSuccess(p0: SessionDescription?) {}
+                                        override fun onSetSuccess() {
+                                            Log.d(TAG, "P2P Answerer local SDP answer set")
+                                            if (!isClosed) scope.launch { onAnswerCreated(sdp) }
+                                        }
+                                        override fun onCreateFailure(p0: String?) {}
+                                        override fun onSetFailure(p0: String?) {
+                                            val msg = "Failed setting local P2P answer: ${p0 ?: "unknown"}"
+                                            Log.e(TAG, msg)
+                                            if (!isClosed) scope.launch { onError(msg) }
+                                        }
+                                    }, sdp)
+                                }
                             }
-                        }
-                        override fun onSetSuccess() {}
-                        override fun onCreateFailure(p0: String?) {
-                            val msg = "Failed creating P2P answer: ${p0 ?: "unknown"}"
-                            Log.e(TAG, msg)
-                            scope.launch { onError(msg) }
-                        }
-                        override fun onSetFailure(p0: String?) {}
-                    }, sdpConstraints)
-                }
-                override fun onCreateFailure(p0: String?) {}
-                override fun onSetFailure(p0: String?) {
-                    val msg = "Failed setting remote P2P offer: ${p0 ?: "unknown"}"
-                    Log.e(TAG, msg)
-                    scope.launch { onError(msg) }
-                }
-            }, remoteOffer)
-        } catch (e: Exception) {
-            val msg = "P2P answerer initialization error: ${e.message}"
-            Log.e(TAG, msg, e)
-            _connectionState.value = PeerConnection.PeerConnectionState.FAILED
-            scope.launch { onError(msg) }
+                            override fun onSetSuccess() {}
+                            override fun onCreateFailure(p0: String?) {
+                                val msg = "Failed creating P2P answer: ${p0 ?: "unknown"}"
+                                Log.e(TAG, msg)
+                                if (!isClosed) scope.launch { onError(msg) }
+                            }
+                            override fun onSetFailure(p0: String?) {}
+                        }, sdpConstraints)
+                    }
+                    override fun onCreateFailure(p0: String?) {}
+                    override fun onSetFailure(p0: String?) {
+                        val msg = "Failed setting remote P2P offer: ${p0 ?: "unknown"}"
+                        Log.e(TAG, msg)
+                        if (!isClosed) scope.launch { onError(msg) }
+                    }
+                }, remoteOffer)
+            } catch (e: Exception) {
+                val msg = "P2P answerer initialization error: ${e.message}"
+                Log.e(TAG, msg, e)
+                _connectionState.value = PeerConnection.PeerConnectionState.FAILED
+                onError(msg)
+            }
         }
     }
 
@@ -1566,6 +1587,7 @@ class WebRtcManager(private val context: Context) {
     }
 
     fun close() {
+        isClosed = true
         screenFrameHeartbeatJob?.cancel()
         screenFrameHeartbeatJob = null
         iceFlushJob?.cancel()

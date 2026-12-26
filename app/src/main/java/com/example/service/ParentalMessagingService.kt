@@ -8,7 +8,7 @@ class ParentalMessagingService : FirebaseMessagingService() {
 
     override fun onNewToken(token: String) {
         super.onNewToken(token)
-        Log.d("FCM", "New token: $token")
+        Log.d("FCM", "FCM registration token refreshed (length=${token.length})")
     }
 
     override fun onMessageReceived(message: RemoteMessage) {

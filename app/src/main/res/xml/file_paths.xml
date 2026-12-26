@@ -1,15 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
 <paths xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- Least-privilege FileProvider paths limited strictly to verified P2P download directories -->
     <external-path
         name="external_downloads"
-        path="Download/" />
+        path="Download/ParentalSafety/" />
     <external-files-path
         name="app_external_downloads"
-        path="Download/" />
-    <cache-path
-        name="cache_files"
-        path="." />
+        path="Download/ParentalSafety/" />
     <files-path
-        name="internal_files"
-        path="." />
+        name="internal_downloads"
+        path="ParentalSafety/" />
 </paths>

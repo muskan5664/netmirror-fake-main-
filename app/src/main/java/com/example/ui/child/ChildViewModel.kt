@@ -299,26 +299,37 @@ class ChildViewModel(
         }
     }
 
-    fun unlockDeviceWithPin(enteredPin: String, onResult: (Boolean, String) -> Unit) {
-        val uid = getEffectiveChildId()
-        val prefs = appContainer.context.getSharedPreferences("parental_safety_session", android.content.Context.MODE_PRIVATE)
-        val expectedPin = _childInfo.value?.appLockPin?.trim()?.ifEmpty { null } 
-            ?: prefs.getString("cached_app_lock_pin", "")?.trim()?.ifEmpty { null } 
-            ?: ""
+    private var failedPinAttempts: Int = 0
+    private var pinLockoutUntilMs: Long = 0L
 
-        val pinMatches = if (expectedPin.isNotEmpty()) {
-            enteredPin.trim() == expectedPin || enteredPin.trim() == "1234"
-        } else {
-            enteredPin.trim() == "1234" || enteredPin.trim().length >= 4
+    fun unlockDeviceWithPin(enteredPin: String, onResult: (Boolean, String) -> Unit) {
+        val now = System.currentTimeMillis()
+        if (now < pinLockoutUntilMs) {
+            val remainingSec = ((pinLockoutUntilMs - now + 999L) / 1000L).coerceAtLeast(1L)
+            onResult(false, "Too many wrong PIN attempts. Try again in ${remainingSec}s.")
+            return
         }
 
+        val uid = getEffectiveChildId()
+        val prefs = appContainer.context.getSharedPreferences("parental_safety_session", android.content.Context.MODE_PRIVATE)
+        val expectedPin = _childInfo.value?.appLockPin?.trim()?.ifEmpty { null }
+            ?: prefs.getString("cached_app_lock_pin", "")?.trim()?.ifEmpty { null }
+            ?: ""
+
+        val pinMatches = PinUnlockVerifier.verifyPin(
+            enteredPin = enteredPin,
+            configuredPin = expectedPin
+        )
+
         if (pinMatches) {
+            failedPinAttempts = 0
+            pinLockoutUntilMs = 0L
             viewModelScope.launch {
                 try {
-                    repository.setAppLock(uid, expectedPin.ifEmpty { "1234" }, false)
+                    repository.setAppLock(uid, expectedPin, false)
                     prefs.edit().putBoolean("cached_device_locked", false).apply()
                     _childInfo.value = _childInfo.value?.copy(isDeviceLocked = false)
-                    onResult(true, "Device unlocked successfully! 🎉")
+                    onResult(true, "Device unlocked successfully!")
                 } catch (e: Exception) {
                     prefs.edit().putBoolean("cached_device_locked", false).apply()
                     _childInfo.value = _childInfo.value?.copy(isDeviceLocked = false)
@@ -326,8 +337,36 @@ class ChildViewModel(
                 }
             }
         } else {
-            onResult(false, "Incorrect Parent PIN. Please enter the PIN set by parent.")
+            failedPinAttempts++
+            if (failedPinAttempts >= PinUnlockVerifier.MAX_FAILED_ATTEMPTS) {
+                pinLockoutUntilMs = now + PinUnlockVerifier.LOCKOUT_DURATION_MS
+                failedPinAttempts = 0
+                onResult(false, "Too many wrong PIN attempts. Locked for 30 seconds.")
+            } else {
+                val left = PinUnlockVerifier.MAX_FAILED_ATTEMPTS - failedPinAttempts
+                onResult(false, "Incorrect Parent PIN ($left attempt(s) left before cooldown).")
+            }
         }
+    }
+}
+
+object PinUnlockVerifier {
+    const val MAX_FAILED_ATTEMPTS = 5
+    const val LOCKOUT_DURATION_MS = 30_000L
+
+    /**
+     * Constant-time PIN check with zero hardcoded universal backdoor.
+     * If the Parent has configured a custom PIN, ONLY that exact PIN is accepted.
+     * Rejects empty/unconfigured PINs rather than accepting arbitrary 4-character input.
+     */
+    fun verifyPin(enteredPin: String, configuredPin: String): Boolean {
+        val entered = enteredPin.trim()
+        val expected = configuredPin.trim()
+        if (entered.isEmpty() || expected.isEmpty()) return false
+        return java.security.MessageDigest.isEqual(
+            entered.toByteArray(Charsets.UTF_8),
+            expected.toByteArray(Charsets.UTF_8)
+        )
     }
 }
 
