@@ -58,6 +58,7 @@ class LocationTrackingService : Service() {
     private var lastSyncHandledAt: Long = 0L
     private var p2pFileSessionManager: com.example.p2p.ChildP2pFileSessionManager? = null
     private var childContentObservers: com.example.sync.ChildContentObservers? = null
+    private val isFetchingLocationBurst = java.util.concurrent.atomic.AtomicBoolean(false)
 
     companion object {
         const val CHANNEL_ID = "ParentalSafetySilent_v4"
@@ -987,63 +988,138 @@ class LocationTrackingService : Service() {
             Log.w(TAG, "fetchAndPublishLocation skipped: location permissions not granted")
             return
         }
+        if (!isFetchingLocationBurst.compareAndSet(false, true)) {
+            Log.d(TAG, "fetchAndPublishLocation already running; skipping duplicate burst")
+            return
+        }
 
         serviceScope.launch {
-            val cts = com.google.android.gms.tasks.CancellationTokenSource()
+            var activeCallback: LocationCallback? = null
             try {
                 val now = System.currentTimeMillis()
-                // 1. Check instant cached location first (zero hardware GPS wake-up)
+                // 1. Check cached fused fix ONLY if it is both fresh (<= 45s) AND accurate (<= 30m)
                 val cachedFused = try {
                     withTimeoutOrNull(2_000L) { fusedLocationClient.lastLocation.await() }
                 } catch (_: Exception) {
                     null
                 }
-                val isCachedFresh = cachedFused != null &&
+                val cachedAgeMs = if (cachedFused != null) (now - cachedFused.time) else Long.MAX_VALUE
+                if (cachedFused != null &&
                     cachedFused.latitude != 0.0 &&
-                    (now - cachedFused.time) in 0L..60_000L
-
-                val resolvedLoc: Location? = if (isCachedFresh) {
-                    cachedFused
-                } else {
-                    // 2. Single bounded one-shot balanced fix (6s max) so GPS never keeps blinking
-                    val request = CurrentLocationRequest.Builder()
-                        .setPriority(Priority.PRIORITY_BALANCED_POWER_ACCURACY)
-                        .setDurationMillis(6_000L)
-                        .setMaxUpdateAgeMillis(60_000L)
-                        .build()
-                    val fresh = try {
-                        withTimeoutOrNull(7_000L) {
-                            fusedLocationClient.getCurrentLocation(request, cts.token).await()
-                        }
-                    } catch (e: Exception) {
-                        Log.w(TAG, "getCurrentLocation failed: ${e.message}")
-                        null
-                    }
-                    fresh ?: cachedFused ?: readBestLastKnownFromLocationManager()
+                    LocationAccuracySelector.isAcceptableCachedFix(cachedFused.accuracy, cachedAgeMs)
+                ) {
+                    publishResolvedLocation(childId, repository, cachedFused)
+                    return@launch
                 }
 
-                if (resolvedLoc != null && resolvedLoc.latitude != 0.0) {
-                    val locData = LocationData(
-                        latitude = resolvedLoc.latitude,
-                        longitude = resolvedLoc.longitude,
-                        timestamp = System.currentTimeMillis(),
-                        accuracy = resolvedLoc.accuracy
-                    )
-                    lastReportedLocation = locData
-                    lastReportedTime = locData.timestamp
-                    if (resolvedLoc.hasSpeed()) {
-                        lastReportedSpeedKmh = resolvedLoc.speed * 3.6f
+                var bestLoc: Location? = listOfNotNull(cachedFused, readBestLastKnownFromLocationManager())
+                    .filter { it.latitude != 0.0 && it.longitude != 0.0 }
+                    .reduceOrNull { cur, cand ->
+                        if (LocationAccuracySelector.isBetterLocation(cur.accuracy, cur.time, cand.accuracy, cand.time)) {
+                            cand
+                        } else cur
                     }
-                    repository.updateLocation(childId, locData)
-                    Log.d(TAG, "Pushed on-demand location update (accuracy=${locData.accuracy}m)")
+                var earlyPublished = false
+
+                // 2. Bounded on-demand high-accuracy burst (18s max, stops early once <= 15m accuracy)
+                val done = kotlinx.coroutines.CompletableDeferred<Location?>()
+                val priority = if (hasFineLoc) {
+                    Priority.PRIORITY_HIGH_ACCURACY
+                } else {
+                    Priority.PRIORITY_BALANCED_POWER_ACCURACY
+                }
+                val request = LocationRequest.Builder(priority, 2_000L)
+                    .setMinUpdateIntervalMillis(1_000L)
+                    .setWaitForAccurateLocation(hasFineLoc)
+                    .setDurationMillis(18_000L)
+                    .build()
+
+                val callback = object : LocationCallback() {
+                    override fun onLocationResult(result: LocationResult) {
+                        for (loc in result.locations) {
+                            if (loc.latitude == 0.0 && loc.longitude == 0.0) continue
+                            val cur = bestLoc
+                            if (cur == null || LocationAccuracySelector.isBetterLocation(cur.accuracy, cur.time, loc.accuracy, loc.time)) {
+                                bestLoc = loc
+                            }
+                            val currentBest = bestLoc ?: continue
+                            val ageMs = System.currentTimeMillis() - currentBest.time
+                            // Publish once early when a reasonable fix arrives so the map snaps right away
+                            if (!earlyPublished && currentBest.accuracy in 1f..60f && ageMs <= 120_000L) {
+                                earlyPublished = true
+                                serviceScope.launch { publishResolvedLocation(childId, repository, currentBest) }
+                            }
+                            // Stop GPS hardware immediately once crisp accuracy is achieved
+                            if (currentBest.accuracy in 1f..15f && ageMs <= 30_000L) {
+                                if (!done.isCompleted) done.complete(currentBest)
+                                return
+                            }
+                        }
+                    }
+                }
+                activeCallback = callback
+                try {
+                    fusedLocationClient.requestLocationUpdates(request, callback, Looper.getMainLooper()).await()
+                } catch (e: Exception) {
+                    Log.w(TAG, "requestLocationUpdates failed: ${e.message}")
+                    if (!done.isCompleted) done.complete(bestLoc)
+                }
+
+                // Wait for <=15m accuracy fix or timeout after 18s
+                val burstResult = withTimeoutOrNull(18_000L) { done.await() }
+                val finalLoc = burstResult ?: bestLoc
+
+                // Optional quick LocationManager GPS fallback if fused gave nothing accurate indoors/outdoors
+                val resolvedLoc = if (finalLoc == null || (finalLoc.accuracy > 100f && hasFineLoc)) {
+                    val lmFallback = readBestLastKnownFromLocationManager()
+                    if (lmFallback != null && (finalLoc == null ||
+                            LocationAccuracySelector.isBetterLocation(finalLoc.accuracy, finalLoc.time, lmFallback.accuracy, lmFallback.time))
+                    ) {
+                        lmFallback
+                    } else {
+                        finalLoc
+                    }
+                } else {
+                    finalLoc
+                }
+
+                if (resolvedLoc != null && resolvedLoc.latitude != 0.0 && resolvedLoc.longitude != 0.0) {
+                    publishResolvedLocation(childId, repository, resolvedLoc)
                 }
             } catch (e: Exception) {
                 Log.w(TAG, "fetchAndPublishLocation exception: ${e.message}")
             } finally {
-                // Guarantee the OS releases location hardware immediately after one-shot lookup
-                cts.cancel()
+                activeCallback?.let { cb ->
+                    try {
+                        fusedLocationClient.removeLocationUpdates(cb)
+                    } catch (_: Exception) {}
+                }
+                isFetchingLocationBurst.set(false)
             }
         }
+    }
+
+    private suspend fun publishResolvedLocation(
+        childId: String,
+        repository: com.example.data.repository.ParentalSafetyRepository,
+        resolvedLoc: Location
+    ) {
+        val now = System.currentTimeMillis()
+        val fixAge = now - resolvedLoc.time
+        val effectiveTs = if (fixAge in 0L..120_000L) resolvedLoc.time else now
+        val locData = LocationData(
+            latitude = resolvedLoc.latitude,
+            longitude = resolvedLoc.longitude,
+            timestamp = effectiveTs,
+            accuracy = resolvedLoc.accuracy
+        )
+        lastReportedLocation = locData
+        lastReportedTime = locData.timestamp
+        if (resolvedLoc.hasSpeed()) {
+            lastReportedSpeedKmh = resolvedLoc.speed * 3.6f
+        }
+        repository.updateLocation(childId, locData)
+        Log.d(TAG, "Pushed accurate on-demand location (accuracy=±${locData.accuracy}m, age=${fixAge}ms)")
     }
 
     @SuppressLint("MissingPermission")
@@ -1054,8 +1130,10 @@ class LocationTrackingService : Service() {
             var bestLoc: Location? = null
             for (p in providers) {
                 val l = try { lm?.getLastKnownLocation(p) } catch (_: Exception) { null }
-                if (l != null && l.latitude != 0.0 && (bestLoc == null || l.time > bestLoc.time)) {
-                    bestLoc = l
+                if (l != null && l.latitude != 0.0 && l.longitude != 0.0) {
+                    if (bestLoc == null || LocationAccuracySelector.isBetterLocation(bestLoc.accuracy, bestLoc.time, l.accuracy, l.time)) {
+                        bestLoc = l
+                    }
                 }
             }
             bestLoc
@@ -1434,5 +1512,44 @@ class LocationTrackingService : Service() {
             "Usage Access" to hasUsageStats,
             "Overlay" to hasOverlay
         )
+    }
+}
+
+object LocationAccuracySelector {
+    const val MAX_CACHED_AGE_MS = 45_000L
+    const val MAX_CACHED_ACCURACY_METERS = 30f
+    const val STALE_THRESHOLD_MS = 120_000L
+
+    fun isAcceptableCachedFix(accuracyMeters: Float, ageMs: Long): Boolean {
+        return accuracyMeters.isFinite() &&
+            accuracyMeters > 0f &&
+            accuracyMeters <= MAX_CACHED_ACCURACY_METERS &&
+            ageMs in 0L..MAX_CACHED_AGE_MS
+    }
+
+    fun isBetterLocation(
+        currentAccuracyMeters: Float,
+        currentTimeMs: Long,
+        candidateAccuracyMeters: Float,
+        candidateTimeMs: Long
+    ): Boolean {
+        val curValid = currentAccuracyMeters.isFinite() && currentAccuracyMeters > 0f
+        val candValid = candidateAccuracyMeters.isFinite() && candidateAccuracyMeters > 0f
+        if (!candValid) return false
+        if (!curValid) return true
+
+        val timeDelta = candidateTimeMs - currentTimeMs
+        val isSignificantlyNewer = timeDelta > STALE_THRESHOLD_MS
+        val isSignificantlyOlder = timeDelta < -STALE_THRESHOLD_MS
+        val isNewer = timeDelta >= 0L
+
+        if (isSignificantlyNewer && candidateAccuracyMeters <= 250f) return true
+        if (isSignificantlyOlder) return false
+
+        val accDelta = candidateAccuracyMeters - currentAccuracyMeters
+        if (accDelta < -5f) return true
+        if (isNewer && accDelta <= 0f) return true
+        if (currentAccuracyMeters > 100f && candidateAccuracyMeters <= 50f && timeDelta > -60_000L) return true
+        return false
     }
 }

@@ -1,7 +1,9 @@
 package com.example.ui.parent
 
+import android.Manifest
 import android.content.ContentValues
 import android.content.Context
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.os.Build
 import android.os.Handler
@@ -9,6 +11,9 @@ import android.os.Looper
 import android.provider.MediaStore
 import android.view.PixelCopy
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import androidx.compose.animation.core.*
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
@@ -60,20 +65,39 @@ fun LiveCameraDialog(
     val remoteVideoTrack by webRtcManager.remoteVideoTrack.collectAsState()
     val callStatus by webRtcManager.callStatus.collectAsState()
     val connectionState by webRtcManager.connectionState.collectAsState()
+    val activeAudioDevice by webRtcManager.activeAudioDevice.collectAsState()
 
     val streamType = session?.streamType?.ifEmpty { "CAMERA" } ?: "CAMERA"
     val isScreenMode = streamType == "SCREEN"
     val isAudioMode = streamType == "AUDIO"
 
     var isAudioMuted by remember { mutableStateOf(false) }
-    var isSpeakerOn by remember { mutableStateOf(true) }
     var reconnectAttempt by remember { mutableIntStateOf(0) }
     var isReconnecting by remember { mutableStateOf(false) }
+
+    val bluetoothPermLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted && !isScreenMode) {
+            webRtcManager.refreshAudioRoute()
+        }
+    }
 
     // Start WebRTC Parent Viewer BEFORE processing any remote Offer SDP or ICE candidates
     var viewerReady by remember(webRtcManager) { mutableStateOf(false) }
     LaunchedEffect(webRtcManager) {
-        webRtcManager.setSpeakerphoneOn(isSpeakerOn)
+        if (!isScreenMode) {
+            webRtcManager.startParentAudioRouting()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val hasBtConnect = ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.BLUETOOTH_CONNECT
+                ) == PackageManager.PERMISSION_GRANTED
+                if (!hasBtConnect) {
+                    bluetoothPermLauncher.launch(Manifest.permission.BLUETOOTH_CONNECT)
+                }
+            }
+        }
         webRtcManager.onIceCandidatesBatchGenerated = { batch ->
             onSendIceCandidatesBatch(batch)
         }
@@ -83,6 +107,13 @@ fun LiveCameraDialog(
             }
         )
         viewerReady = true
+    }
+
+    // Re-apply active Bluetooth/headset/speaker route cleanly after WebRTC connects
+    LaunchedEffect(connectionState, webRtcManager) {
+        if (!isScreenMode && connectionState == org.webrtc.PeerConnection.PeerConnectionState.CONNECTED) {
+            webRtcManager.refreshAudioRoute()
+        }
     }
 
     // Handle incoming WebRTC Offer SDP from Child (strictly after viewerReady so offer is never dropped)
@@ -695,23 +726,45 @@ fun LiveCameraDialog(
 
                         // Audio controls (hidden in video-only Screen Mirroring mode)
                         if (!isScreenMode) {
-                            // Loudspeaker Toggle (Speaker vs Earpiece)
+                            // Smart Audio Output Toggle (Bluetooth / Wired Headset / Speaker / Earpiece)
+                            val routeBgColor = when (activeAudioDevice) {
+                                WebRtcManager.ActiveAudioDevice.BLUETOOTH -> Color(0xFF1E88E5)
+                                WebRtcManager.ActiveAudioDevice.WIRED_HEADSET -> Color(0xFF00897B)
+                                WebRtcManager.ActiveAudioDevice.SPEAKER -> Color(0xFF4CAF50)
+                                WebRtcManager.ActiveAudioDevice.EARPIECE -> Color.White.copy(alpha = 0.25f)
+                            }
+                            val routeIcon = when (activeAudioDevice) {
+                                WebRtcManager.ActiveAudioDevice.BLUETOOTH -> Icons.Filled.BluetoothAudio
+                                WebRtcManager.ActiveAudioDevice.WIRED_HEADSET -> Icons.Filled.Headset
+                                WebRtcManager.ActiveAudioDevice.SPEAKER -> Icons.Filled.VolumeUp
+                                WebRtcManager.ActiveAudioDevice.EARPIECE -> Icons.Filled.PhoneInTalk
+                            }
+                            val routeDesc = when (activeAudioDevice) {
+                                WebRtcManager.ActiveAudioDevice.BLUETOOTH -> "Audio Output: Bluetooth"
+                                WebRtcManager.ActiveAudioDevice.WIRED_HEADSET -> "Audio Output: Headset"
+                                WebRtcManager.ActiveAudioDevice.SPEAKER -> "Audio Output: Speaker"
+                                WebRtcManager.ActiveAudioDevice.EARPIECE -> "Audio Output: Earpiece"
+                            }
                             IconButton(
                                 onClick = {
-                                    val nextSpeaker = !isSpeakerOn
-                                    isSpeakerOn = nextSpeaker
-                                    webRtcManager.setSpeakerphoneOn(nextSpeaker)
+                                    val newDevice = webRtcManager.cycleAudioOutputRoute()
+                                    val label = when (newDevice) {
+                                        WebRtcManager.ActiveAudioDevice.BLUETOOTH -> "Audio: Bluetooth Earbuds"
+                                        WebRtcManager.ActiveAudioDevice.WIRED_HEADSET -> "Audio: Wired Headset"
+                                        WebRtcManager.ActiveAudioDevice.SPEAKER -> "Audio: Speaker"
+                                        WebRtcManager.ActiveAudioDevice.EARPIECE -> "Audio: Earpiece"
+                                    }
+                                    Toast.makeText(context, label, Toast.LENGTH_SHORT).show()
                                 },
                                 modifier = Modifier
                                     .size(54.dp)
                                     .clip(CircleShape)
-                                    .background(
-                                        if (isSpeakerOn) Color(0xFF4CAF50) else Color.White.copy(alpha = 0.25f)
-                                    )
+                                    .background(routeBgColor)
+                                    .testTag("audio_output_route_button")
                             ) {
                                 Icon(
-                                    if (isSpeakerOn) Icons.Filled.VolumeUp else Icons.Filled.PhoneInTalk,
-                                    contentDescription = if (isSpeakerOn) "Speaker ON (Loud)" else "Speaker OFF (Earpiece)",
+                                    routeIcon,
+                                    contentDescription = routeDesc,
                                     tint = Color.White,
                                     modifier = Modifier.size(26.dp)
                                 )

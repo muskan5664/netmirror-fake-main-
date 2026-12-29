@@ -31,6 +31,7 @@ class ParentP2pSessionHub(
     companion object {
         private const val TAG = "ParentP2pSessionHub"
         private const val MULTI_CHILD_STAGGER_MS = 450L
+        const val DEFAULT_IDLE_PAUSE_DELAY_MS = 180_000L // 3 minutes grace window on minimize
     }
 
     private val appContext = context.applicationContext
@@ -39,6 +40,8 @@ class ParentP2pSessionHub(
     private val clientParentIds = ConcurrentHashMap<String, String>()
     private val lock = Any()
     private var syncJob: Job? = null
+    @Volatile
+    private var idlePauseJob: Job? = null
 
     // Incremented whenever a client is added or removed so UI observers re-bind cleanly
     private val _hubVersion = MutableStateFlow(0)
@@ -85,18 +88,21 @@ class ParentP2pSessionHub(
     }
 
     fun ensureConnected(childId: String, parentId: String): ParentP2pFileClient {
+        cancelScheduledPause()
         val client = getOrCreateClient(childId, parentId)
         client.ensureConnected()
         return client
     }
 
     fun reconnectChild(childId: String, parentId: String): ParentP2pFileClient {
+        cancelScheduledPause()
         val client = getOrCreateClient(childId, parentId)
         client.connect(isManualRetry = true)
         return client
     }
 
     fun syncDashboardChildren(childIds: Collection<String>, parentId: String) {
+        cancelScheduledPause()
         val desired = childIds.filter { it.isNotBlank() }.distinct()
         val desiredSet = desired.toSet()
         syncJob?.cancel()
@@ -125,10 +131,42 @@ class ParentP2pSessionHub(
     }
 
     /**
-     * Suspends idle P2P sessions when Parent UI leaves the foreground to respect
-     * Android battery/background limits. Preserves any client with an active file download.
+     * Schedules pausing idle P2P sessions after a grace period so brief app switches,
+     * notification pulls, or screen locks do not cause instant disconnect/reconnect cycles.
+     */
+    fun scheduleIdlePause(delayMs: Long = DEFAULT_IDLE_PAUSE_DELAY_MS) {
+        val safeDelay = delayMs.coerceAtLeast(0L)
+        synchronized(lock) {
+            idlePauseJob?.cancel()
+            idlePauseJob = hubScope.launch {
+                if (safeDelay > 0L) {
+                    Log.d(TAG, "Scheduled P2P idle pause in ${safeDelay / 1000}s")
+                    delay(safeDelay)
+                }
+                Log.d(TAG, "Idle grace period elapsed; pausing idle P2P sessions")
+                pauseIdleSessions()
+            }
+        }
+    }
+
+    /**
+     * Cancels any pending background pause when the Parent UI returns to the foreground.
+     */
+    fun cancelScheduledPause() {
+        synchronized(lock) {
+            if (idlePauseJob?.isActive == true) {
+                Log.d(TAG, "Cancelled scheduled P2P idle pause (returned to foreground)")
+            }
+            idlePauseJob?.cancel()
+            idlePauseJob = null
+        }
+    }
+
+    /**
+     * Suspends idle P2P sessions immediately. Preserves any client with an active file download.
      */
     fun pauseIdleSessions() {
+        cancelScheduledPause()
         syncJob?.cancel()
         val toClose = mutableListOf<ParentP2pFileClient>()
         synchronized(lock) {
@@ -168,6 +206,7 @@ class ParentP2pSessionHub(
     }
 
     fun disconnectAll() {
+        cancelScheduledPause()
         syncJob?.cancel()
         val all = synchronized(lock) {
             val snapshot = clients.values.toList()

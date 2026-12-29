@@ -1,15 +1,22 @@
 package com.example.ui.parent
 
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
@@ -147,6 +154,23 @@ fun ParentDashboardScreen(
     // Shared reusable WebRTC P2P presence & battery hub (zero Firestore battery/online/heartbeat)
     val lifecycleOwner = LocalLifecycleOwner.current
     val parentId = remember(appContainer) { appContainer.getOrCreateParentId() }
+    val sessionPrefs = remember(context) {
+        context.getSharedPreferences("parental_safety_session", Context.MODE_PRIVATE)
+    }
+    var selectedDashboardChildId by remember {
+        mutableStateOf(sessionPrefs.getString("selected_dashboard_child_id", null))
+    }
+    val selectedChild: Child? = remember(children, selectedDashboardChildId) {
+        children.find { it.id == selectedDashboardChildId } ?: children.firstOrNull()
+    }
+    LaunchedEffect(selectedChild?.id) {
+        val resolvedId = selectedChild?.id
+        if (resolvedId != null && resolvedId != selectedDashboardChildId) {
+            selectedDashboardChildId = resolvedId
+            sessionPrefs.edit().putString("selected_dashboard_child_id", resolvedId).apply()
+        }
+    }
+
     var isDashboardForeground by remember { mutableStateOf(true) }
     val hubVersion by appContainer.p2pSessionHub.hubVersion.collectAsState()
 
@@ -159,10 +183,11 @@ fun ParentDashboardScreen(
             when (event) {
                 Lifecycle.Event.ON_START -> {
                     isDashboardForeground = true
+                    appContainer.p2pSessionHub.cancelScheduledPause()
                 }
                 Lifecycle.Event.ON_STOP -> {
                     isDashboardForeground = false
-                    appContainer.p2pSessionHub.pauseIdleSessions()
+                    appContainer.p2pSessionHub.scheduleIdlePause()
                 }
                 else -> {}
             }
@@ -170,33 +195,32 @@ fun ParentDashboardScreen(
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
-            appContainer.p2pSessionHub.pauseIdleSessions()
+            appContainer.p2pSessionHub.scheduleIdlePause()
         }
     }
 
-    val childIdsKey = remember(children) { children.map { it.id } }
-    LaunchedEffect(childIdsKey, parentId, isDashboardForeground) {
-        if (isDashboardForeground && childIdsKey.isNotEmpty()) {
-            appContainer.p2pSessionHub.syncDashboardChildren(childIdsKey, parentId)
-        } else if (childIdsKey.isEmpty()) {
+    // Connect P2P strictly to the ONE currently selected child so multiple paired phones never connect all at once
+    val activeChildIdsKey = remember(selectedChild?.id) {
+        listOfNotNull(selectedChild?.id)
+    }
+    LaunchedEffect(activeChildIdsKey, parentId, isDashboardForeground, children.isEmpty()) {
+        if (children.isEmpty()) {
             appContainer.p2pSessionHub.disconnectAll()
+        } else if (isDashboardForeground && activeChildIdsKey.isNotEmpty()) {
+            appContainer.p2pSessionHub.syncDashboardChildren(activeChildIdsKey, parentId)
         }
     }
 
-    // Count strictly authenticated P2P online children (never Firestore flags or stale timestamps)
-    val onlineChildIds by produceState(initialValue = emptySet<String>(), childIdsKey, hubVersion) {
-        val clientFlows = childIdsKey.mapNotNull { id ->
-            appContainer.p2pSessionHub.getExistingClient(id)?.let { client ->
-                client.isChildOnline.map { online -> id to online }
-            }
-        }
-        if (clientFlows.isEmpty()) {
-            value = emptySet()
-            return@produceState
-        }
-        combine(clientFlows) { entries ->
-            entries.filter { it.second }.map { it.first }.toSet()
-        }.collect { value = it }
+    // Track P2P state for the currently selected child so the top selector and header stay in sync
+    val selectedClient = remember(selectedChild?.id, hubVersion) {
+        selectedChild?.id?.let { appContainer.p2pSessionHub.getExistingClient(it) }
+    }
+    val selectedClientOnline by (selectedClient?.isChildOnline ?: remember { MutableStateFlow(false) })
+        .collectAsStateWithLifecycle()
+    val selectedClientState by (selectedClient?.connectionState ?: remember { MutableStateFlow(P2pConnectionState.CHILD_OFFLINE) })
+        .collectAsStateWithLifecycle()
+    val onlineChildIds = remember(selectedChild?.id, selectedClientOnline) {
+        if (selectedChild != null && selectedClientOnline) setOf(selectedChild.id) else emptySet()
     }
 
     LaunchedEffect(userMessage) {
@@ -550,12 +574,38 @@ fun ParentDashboardScreen(
                 LazyColumn(
                     modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(16.dp)
+                    verticalArrangement = Arrangement.spacedBy(14.dp)
                 ) {
-                    item {
+                    if (children.size >= 2) {
+                        item(key = "device_selector_bar") {
+                            DeviceSelectorBar(
+                                children = children,
+                                selectedChildId = selectedChild?.id,
+                                selectedChildOnline = selectedClientOnline,
+                                selectedChildState = selectedClientState,
+                                savedDeviceStatuses = savedDeviceStatuses,
+                                onSelectChild = { picked ->
+                                    if (picked.id != selectedDashboardChildId) {
+                                        selectedDashboardChildId = picked.id
+                                        sessionPrefs.edit()
+                                            .putString("selected_dashboard_child_id", picked.id)
+                                            .apply()
+                                    }
+                                },
+                                onAddDeviceClick = {
+                                    if (!isGeneratingCode) {
+                                        viewModel.generatePairingCode()
+                                    }
+                                }
+                            )
+                        }
+                    }
+
+                    item(key = "overview_card") {
                         DashboardOverviewCard(
                             childrenCount = children.size,
                             onlineCount = onlineChildIds.size,
+                            selectedChildName = selectedChild?.name?.ifBlank { "Child Device" },
                             onAddDeviceClick = {
                                 if (!isGeneratingCode) {
                                     viewModel.generatePairingCode()
@@ -564,98 +614,106 @@ fun ParentDashboardScreen(
                         )
                     }
 
-                    items(children, key = { it.id }) { child ->
-                        val sharedClient = remember(child.id, hubVersion) {
-                            appContainer.p2pSessionHub.getExistingClient(child.id)
-                        }
-                        ChildCard(
-                            child = child,
-                            currentTime = currentTime,
-                            repository = appContainer.repository,
-                            savedDeviceStatus = savedDeviceStatuses[child.id],
-                            p2pClient = sharedClient,
-                            onP2pReconnectClick = {
-                                appContainer.p2pSessionHub.reconnectChild(child.id, parentId)
-                            },
-                            onClick = {
-                                selectedChildIdForLiveMap = child.id
-                            },
-                            onLiveMapClick = {
-                                selectedChildIdForLiveMap = child.id
-                            },
-                            onLiveCameraClick = {
-                                viewModel.openLiveCamera(child)
-                            },
-                            onScreenMirrorClick = {
-                                viewModel.openScreenMirroring(child)
-                            },
-                            onOneWayAudioClick = {
-                                viewModel.openOneWayAudio(child)
-                            },
-                            onInstantBlockToggle = {
-                                viewModel.toggleInstantBlock(child)
-                            },
-                            onDowntimeClick = {
-                                childForDowntime = child
-                            },
-                            onSocialDetectionClick = {
-                                childForSocialDetection = child
-                            },
-                            onWebsiteRestrictionsClick = {
-                                childForWebsiteRestrictions = child
-                            },
-                            onDrivingDetectionClick = {
-                                childForDrivingDetection = child
-                            },
-                            onPermissionsClick = {
-                                childForPermissions = child
-                            },
-                            onOpenActivityTab = { tabIndex ->
-                                val section = when (tabIndex) {
-                                    0 -> ParentActivitySection.SMS
-                                    1 -> ParentActivitySection.CALLS
-                                    2 -> ParentActivitySection.APP_USAGE
-                                    3 -> ParentActivitySection.NOTIFICATIONS
-                                    else -> ParentActivitySection.WEB_HISTORY
+                    selectedChild?.let { currentChild ->
+                        item(key = "selected_child_container") {
+                            AnimatedContent(
+                                targetState = currentChild,
+                                transitionSpec = { fadeIn(tween(180)) togetherWith fadeOut(tween(120)) },
+                                label = "selected_child_switch"
+                            ) { child ->
+                                val sharedClient = remember(child.id, hubVersion) {
+                                    appContainer.p2pSessionHub.getExistingClient(child.id)
                                 }
-                                activeActivityDialog = child to section
-                            },
-                            onRenameClick = {
-                                childToRename = child
-                            },
-                            onRemoveClick = {
-                                childToRemove = child
-                            },
-                            onSyncRequestClick = {
-                                appContainer.p2pSessionHub.reconnectChild(child.id, parentId)
-                                viewModel.requestChildSync(child.id)
-                                Toast.makeText(context, "Reconnecting P2P & requesting device sync...", Toast.LENGTH_SHORT).show()
-                            },
-                            onToggleSiren = {
-                                viewModel.toggleSiren(child)
-                            },
-                            onSafeZoneClick = {
-                                childForSafeZone = child
-                            },
-                            onNotificationSettingsClick = {
-                                childForNotificationSettings = child
-                            },
-                            onSmsAndCallsClick = {
-                                activeActivityDialog = child to ParentActivitySection.SMS
-                            },
-                            onAppBlockerClick = {
-                                childForAppBlocker = child
-                            },
-                            onAppLockClick = {
-                                childForAppLock = child
-                            },
-                            onRemoteFilesClick = {
-                                childForRemoteFiles = child
-                            },
-                            onRemoteControlClick = {
-                                childForRemoteControl = child
+                                ChildCard(
+                                    child = child,
+                                    currentTime = currentTime,
+                                    repository = appContainer.repository,
+                                    savedDeviceStatus = savedDeviceStatuses[child.id],
+                                    p2pClient = sharedClient,
+                                    onP2pReconnectClick = {
+                                        appContainer.p2pSessionHub.reconnectChild(child.id, parentId)
+                                    },
+                                    onClick = {
+                                        selectedChildIdForLiveMap = child.id
+                                    },
+                                    onLiveMapClick = {
+                                        selectedChildIdForLiveMap = child.id
+                                    },
+                                    onLiveCameraClick = {
+                                        viewModel.openLiveCamera(child)
+                                    },
+                                    onScreenMirrorClick = {
+                                        viewModel.openScreenMirroring(child)
+                                    },
+                                    onOneWayAudioClick = {
+                                        viewModel.openOneWayAudio(child)
+                                    },
+                                    onInstantBlockToggle = {
+                                        viewModel.toggleInstantBlock(child)
+                                    },
+                                    onDowntimeClick = {
+                                        childForDowntime = child
+                                    },
+                                    onSocialDetectionClick = {
+                                        childForSocialDetection = child
+                                    },
+                                    onWebsiteRestrictionsClick = {
+                                        childForWebsiteRestrictions = child
+                                    },
+                                    onDrivingDetectionClick = {
+                                        childForDrivingDetection = child
+                                    },
+                                    onPermissionsClick = {
+                                        childForPermissions = child
+                                    },
+                                    onOpenActivityTab = { tabIndex ->
+                                        val section = when (tabIndex) {
+                                            0 -> ParentActivitySection.SMS
+                                            1 -> ParentActivitySection.CALLS
+                                            2 -> ParentActivitySection.APP_USAGE
+                                            3 -> ParentActivitySection.NOTIFICATIONS
+                                            else -> ParentActivitySection.WEB_HISTORY
+                                        }
+                                        activeActivityDialog = child to section
+                                    },
+                                    onRenameClick = {
+                                        childToRename = child
+                                    },
+                                    onRemoveClick = {
+                                        childToRemove = child
+                                    },
+                                    onSyncRequestClick = {
+                                        appContainer.p2pSessionHub.reconnectChild(child.id, parentId)
+                                        viewModel.requestChildSync(child.id)
+                                        Toast.makeText(context, "Reconnecting P2P & requesting device sync...", Toast.LENGTH_SHORT).show()
+                                    },
+                                    onToggleSiren = {
+                                        viewModel.toggleSiren(child)
+                                    },
+                                    onSafeZoneClick = {
+                                        childForSafeZone = child
+                                    },
+                                    onNotificationSettingsClick = {
+                                        childForNotificationSettings = child
+                                    },
+                                    onSmsAndCallsClick = {
+                                        activeActivityDialog = child to ParentActivitySection.SMS
+                                    },
+                                    onAppBlockerClick = {
+                                        childForAppBlocker = child
+                                    },
+                                    onAppLockClick = {
+                                        childForAppLock = child
+                                    },
+                                    onRemoteFilesClick = {
+                                        childForRemoteFiles = child
+                                    },
+                                    onRemoteControlClick = {
+                                        childForRemoteControl = child
+                                    }
+                                )
                             }
-                        )
+                        }
                     }
                 }
             }
@@ -838,9 +896,164 @@ fun ParentDashboardScreen(
 }
 
 @Composable
+private fun DeviceSelectorBar(
+    children: List<Child>,
+    selectedChildId: String?,
+    selectedChildOnline: Boolean,
+    selectedChildState: P2pConnectionState,
+    savedDeviceStatuses: Map<String, ParentDeviceStatusEntity>,
+    onSelectChild: (Child) -> Unit,
+    onAddDeviceClick: () -> Unit
+) {
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "Select Device (${children.size})",
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+            Text(
+                text = "Only selected phone connects",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+
+        LazyRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            contentPadding = PaddingValues(vertical = 2.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("device_selector_row")
+        ) {
+            items(children, key = { it.id }) { child ->
+                val isSelected = child.id == selectedChildId
+                val displayName = child.name.ifBlank { "Child Device" }
+                val dotColor = when {
+                    isSelected && selectedChildOnline -> Color(0xFF2E7D32)
+                    isSelected && (selectedChildState == P2pConnectionState.CONNECTING || selectedChildState == P2pConnectionState.RECONNECTING) -> Color(0xFFEF6C00)
+                    isSelected -> Color(0xFF9E9E9E)
+                    else -> MaterialTheme.colorScheme.outline.copy(alpha = 0.5f)
+                }
+                val battery = savedDeviceStatuses[child.id]?.batteryLevel ?: child.batteryLevel
+                val statusHint = when {
+                    isSelected && selectedChildOnline -> "Live • $battery%"
+                    isSelected && selectedChildState == P2pConnectionState.CONNECTING -> "Connecting..."
+                    isSelected && selectedChildState == P2pConnectionState.RECONNECTING -> "Reconnecting..."
+                    isSelected -> "Offline • $battery%"
+                    else -> "Tap to view • $battery%"
+                }
+
+                Surface(
+                    onClick = { onSelectChild(child) },
+                    shape = RoundedCornerShape(14.dp),
+                    color = if (isSelected) {
+                        MaterialTheme.colorScheme.primary
+                    } else {
+                        MaterialTheme.colorScheme.surfaceVariant
+                    },
+                    contentColor = if (isSelected) {
+                        MaterialTheme.colorScheme.onPrimary
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    },
+                    border = if (isSelected) {
+                        null
+                    } else {
+                        BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                    },
+                    tonalElevation = if (isSelected) 4.dp else 0.dp,
+                    modifier = Modifier
+                        .heightIn(min = 52.dp)
+                        .testTag("device_selector_${child.id}")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.BottomEnd) {
+                            Icon(
+                                imageVector = Icons.Filled.PhoneAndroid,
+                                contentDescription = null,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .size(9.dp)
+                                    .clip(CircleShape)
+                                    .background(if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant)
+                                    .padding(1.5.dp)
+                                    .clip(CircleShape)
+                                    .background(dotColor)
+                            )
+                        }
+                        Column {
+                            Text(
+                                text = displayName,
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.widthIn(max = 140.dp)
+                            )
+                            Text(
+                                text = statusHint,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (isSelected) {
+                                    MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.85f)
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f)
+                                },
+                                maxLines = 1
+                            )
+                        }
+                    }
+                }
+            }
+
+            item(key = "add_device_chip") {
+                Surface(
+                    onClick = onAddDeviceClick,
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.surface,
+                    contentColor = MaterialTheme.colorScheme.primary,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.4f)),
+                    modifier = Modifier
+                        .heightIn(min = 52.dp)
+                        .testTag("device_selector_add_button")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(Icons.Filled.Add, contentDescription = "Add Device", modifier = Modifier.size(18.dp))
+                        Text(
+                            text = "Add",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 fun DashboardOverviewCard(
     childrenCount: Int,
     onlineCount: Int,
+    selectedChildName: String? = null,
     onAddDeviceClick: () -> Unit
 ) {
     Card(
@@ -854,7 +1067,10 @@ fun DashboardOverviewCard(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.weight(1f)
+                ) {
                     Box(
                         modifier = Modifier
                             .size(36.dp)
@@ -872,13 +1088,23 @@ fun DashboardOverviewCard(
                     Spacer(modifier = Modifier.width(10.dp))
                     Column {
                         Text(
-                            text = "Family Protection Hub",
+                            text = if (childrenCount >= 2 && !selectedChildName.isNullOrBlank()) {
+                                "Viewing: $selectedChildName"
+                            } else {
+                                "Family Protection Hub"
+                            },
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.onPrimaryContainer
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                         Text(
-                            text = "24/7 Background Sync & WebRTC P2P",
+                            text = if (childrenCount >= 2) {
+                                "Active P2P • 3m quick-switch grace"
+                            } else {
+                                "WebRTC P2P • 3m quick-switch grace"
+                            },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f)
                         )
@@ -924,13 +1150,13 @@ fun DashboardOverviewCard(
 
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     Text(
-                        text = "$onlineCount",
+                        text = if (onlineCount > 0) "Online" else "Idle",
                         style = MaterialTheme.typography.headlineSmall,
                         fontWeight = FontWeight.Bold,
-                        color = Color(0xFF2E7D32)
+                        color = if (onlineCount > 0) Color(0xFF2E7D32) else MaterialTheme.colorScheme.onPrimaryContainer
                     )
                     Text(
-                        text = "Active Online",
+                        text = "Selected Phone",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onPrimaryContainer
                     )
@@ -943,13 +1169,13 @@ fun DashboardOverviewCard(
 
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     Text(
-                        text = "Real-Time",
+                        text = "3m",
                         style = MaterialTheme.typography.headlineSmall,
                         fontWeight = FontWeight.Bold,
                         color = MaterialTheme.colorScheme.primary
                     )
                     Text(
-                        text = "On-Demand Mode",
+                        text = "Stay Warm",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onPrimaryContainer
                     )
